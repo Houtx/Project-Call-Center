@@ -37,6 +37,7 @@ class AppUpdateManager(
                 "Update manifest is older than a previously observed release",
             )
         } else {
+            downloader.cleanupCachedFiles()
             UpdateCheckResult.UpToDate
         }
     }
@@ -48,8 +49,8 @@ class AppUpdateManager(
 
     fun launchInstaller(verifiedApk: VerifiedApk): InstallLaunchResult = installer.launch(verifiedApk)
 
-    private companion object {
-        fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
+    companion object {
+        fun createHttpClient(baseClient: OkHttpClient = OkHttpClient()): OkHttpClient = baseClient.newBuilder()
             .cache(null)
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(60, TimeUnit.SECONDS)
@@ -57,5 +58,7 @@ class AppUpdateManager(
             .followRedirects(true)
             .followSslRedirects(false)
             .build()
+
+        private fun defaultHttpClient(): OkHttpClient = createHttpClient()
     }
 }

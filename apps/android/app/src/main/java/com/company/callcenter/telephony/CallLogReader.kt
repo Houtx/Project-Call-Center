@@ -5,6 +5,7 @@ import android.content.ContentResolver
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.Bundle
 import android.provider.CallLog
 import android.telephony.PhoneNumberUtils
 import android.util.Log
@@ -27,15 +28,26 @@ class CallLogReader(private val context: Context) {
 
     fun latestOutgoingId(): Long {
         if (!hasPermission()) return -1
+        val projection = arrayOf(CallLog.Calls._ID)
+        val selection = "${CallLog.Calls.TYPE} = ?"
+        val selectionArgs = arrayOf(CallLog.Calls.OUTGOING_TYPE.toString())
+        val sortOrder = "${CallLog.Calls._ID} DESC"
         try {
-            resolver.query(
-                CallLog.Calls.CONTENT_URI,
-                arrayOf(CallLog.Calls._ID),
-                "${CallLog.Calls.TYPE} = ?",
-                arrayOf(CallLog.Calls.OUTGOING_TYPE.toString()),
-                "${CallLog.Calls._ID} DESC",
-            )?.use { cursor ->
-                if (cursor.moveToFirst()) return cursor.getLong(0)
+            val cursor = try {
+                val queryArgs = Bundle().apply {
+                    putString(ContentResolver.QUERY_ARG_SQL_SELECTION, selection)
+                    putStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS, selectionArgs)
+                    putString(ContentResolver.QUERY_ARG_SQL_SORT_ORDER, sortOrder)
+                    putInt(ContentResolver.QUERY_ARG_LIMIT, 1)
+                }
+                resolver.query(CallLog.Calls.CONTENT_URI, projection, queryArgs, null)
+            } catch (_: IllegalArgumentException) {
+                resolver.query(CallLog.Calls.CONTENT_URI, projection, selection, selectionArgs, sortOrder)
+            } catch (_: UnsupportedOperationException) {
+                resolver.query(CallLog.Calls.CONTENT_URI, projection, selection, selectionArgs, sortOrder)
+            }
+            cursor?.use {
+                if (it.moveToFirst()) return it.getLong(0)
             }
         } catch (failure: RuntimeException) {
             Log.w(LOG_TAG, "CallLog baseline unavailable: ${failure.javaClass.simpleName}")

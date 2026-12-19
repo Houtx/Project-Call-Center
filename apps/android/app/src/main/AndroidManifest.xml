@@ -31,6 +31,7 @@
     <application
         android:name=".CallCenterApplication"
         android:allowBackup="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
         android:fullBackupContent="false"
         android:icon="@drawable/ic_launcher"
         android:label="坐席外呼"

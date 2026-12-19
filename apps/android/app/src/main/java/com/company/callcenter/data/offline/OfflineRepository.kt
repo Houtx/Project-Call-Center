@@ -18,6 +18,7 @@ import com.company.callcenter.telephony.CallLogReader
 import com.company.callcenter.telemetry.CallMetricsRecorder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -121,24 +122,27 @@ class OfflineRepository(
         }
     }
 
-    fun statistics(range: CallStatisticsRange): Flow<CallStatistics> = unlocked.flatMapLatest { isUnlocked ->
+    fun statistics(
+        range: CallStatisticsRange,
+        nowMillis: Long = clock(),
+    ): Flow<CallStatistics> = unlocked.flatMapLatest { isUnlocked ->
         if (!isUnlocked) {
             flowOf(CallStatistics())
         } else {
-            dao.observeStatistics(range.sinceMillis(clock())).map { row -> row.toStatistics() }
+            dao.observeStatistics(range.sinceMillis(nowMillis)).map { row -> row.toStatistics() }
         }
     }
 
-    fun createPassword(password: String) {
+    suspend fun createPassword(password: String) = withContext(Dispatchers.Default) {
         access.createPassword(password)
         mutableConfigured.value = true
         mutableUnlocked.value = true
     }
 
-    fun unlock(password: String): OfflineUnlockResult {
+    suspend fun unlock(password: String): OfflineUnlockResult = withContext(Dispatchers.Default) {
         val result = access.verifyPassword(password)
         if (result.unlocked) mutableUnlocked.value = true
-        return result
+        result
     }
 
     fun lock() {
@@ -158,9 +162,9 @@ class OfflineRepository(
         return shouldLock
     }
 
-    fun changePassword(currentPassword: String, newPassword: String): Boolean {
+    suspend fun changePassword(currentPassword: String, newPassword: String): Boolean = withContext(Dispatchers.Default) {
         checkUnlocked()
-        return access.changePassword(currentPassword, newPassword)
+        access.changePassword(currentPassword, newPassword)
     }
 
     suspend fun eraseOfflineData(password: String): Boolean = withContext(Dispatchers.IO) {
@@ -214,21 +218,39 @@ class OfflineRepository(
             val batchId = UUID.randomUUID().toString()
             val importedAt = clock()
             onProgress(0, unique.size)
+            val prepared = ArrayList<PreparedImportContact>(unique.size)
+            var encryptedCount = 0
+            unique.entries.forEach { (hash, phoneAndName) ->
+                coroutineContext.ensureActive()
+                val (phone, name) = phoneAndName
+                prepared += PreparedImportContact(
+                    phoneHash = hash,
+                    encryptedPhone = access.encrypt(phone),
+                    phoneMasked = maskPhone(phone),
+                    encryptedName = name?.let(access::encrypt),
+                )
+                encryptedCount += 1
+                if (encryptedCount % IMPORT_CHUNK_SIZE == 0) {
+                    onProgress(encryptedCount / 2, unique.size)
+                }
+            }
+            if (unique.isNotEmpty()) {
+                onProgress(unique.size / 2, unique.size)
+            }
             database.withTransaction {
                 dao.insertImportBatch(metadata.toEntity(batchId, importedAt))
                 var queueOrder = dao.maximumQueueOrder()
                 var added = 0
-                var processed = 0
-                unique.entries.chunked(IMPORT_CHUNK_SIZE).forEach { chunk ->
-                    val entities = chunk.map { (hash, phoneAndName) ->
-                        val (phone, name) = phoneAndName
+                var written = 0
+                prepared.chunked(IMPORT_CHUNK_SIZE).forEach { chunk ->
+                    val entities = chunk.map { item ->
                         queueOrder += 1
                         OfflineContactEntity(
                             id = UUID.randomUUID().toString(),
-                            encryptedPhone = access.encrypt(phone),
-                            phoneHash = hash,
-                            phoneMasked = maskPhone(phone),
-                            encryptedName = name?.let(access::encrypt),
+                            encryptedPhone = item.encryptedPhone,
+                            phoneHash = item.phoneHash,
+                            phoneMasked = item.phoneMasked,
+                            encryptedName = item.encryptedName,
                             importedAt = importedAt,
                             state = OfflineContactState.READY.name,
                             attemptCount = 0,
@@ -240,8 +262,8 @@ class OfflineRepository(
                         )
                     }
                     added += dao.insertContacts(entities).count { rowId -> rowId != -1L }
-                    processed += chunk.size
-                    onProgress(processed, unique.size)
+                    written += chunk.size
+                    onProgress((unique.size + written) / 2, unique.size)
                 }
                 val result = OfflineImportResult(
                     addedCount = added,
@@ -368,7 +390,10 @@ class OfflineRepository(
             var completed = 0
             dao.pendingCalls().forEach { pending ->
                 val phone = runCatching { access.decrypt(pending.encryptedPhone) }.getOrNull()
-                    ?: return@forEach
+                if (phone == null) {
+                    if (settlePendingAsUnknownLocked(pending)) completed += 1
+                    return@forEach
+                }
                 val matched = callLogReader.findOutgoing(
                     phone = phone,
                     baselineId = pending.callLogBaselineId,
@@ -582,6 +607,13 @@ class OfflineRepository(
         totalDurationSeconds = totalDurationSeconds,
         averageDurationSeconds = averageDurationSeconds,
         maximumDurationSeconds = maximumDurationSeconds,
+    )
+
+    private data class PreparedImportContact(
+        val phoneHash: String,
+        val encryptedPhone: String,
+        val phoneMasked: String,
+        val encryptedName: String?,
     )
 
     private companion object {

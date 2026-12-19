@@ -3,6 +3,7 @@ package com.company.callcenter
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
@@ -10,56 +11,57 @@ import android.util.Log
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
-import com.company.callcenter.announcement.AppAnnouncement
-import com.company.callcenter.announcement.AppAnnouncementManager
+import androidx.lifecycle.repeatOnLifecycle
+import com.company.callcenter.data.AppMode
+import com.company.callcenter.data.DialAuthorization
+import com.company.callcenter.data.DialSource
+import com.company.callcenter.data.offline.OfflineDialAccessPolicy
+import com.company.callcenter.telephony.CallLaunchRoute
+import com.company.callcenter.telemetry.UsageTelemetryLocationPermissionPolicy
 import com.company.callcenter.ui.AgentApp
 import com.company.callcenter.ui.AgentViewModel
 import com.company.callcenter.ui.AgentViewModelFactory
 import com.company.callcenter.ui.AppModeScreen
+import com.company.callcenter.ui.BlockingLoadingOverlay
 import com.company.callcenter.ui.CallCenterTheme
 import com.company.callcenter.ui.LocationPermissionStatus
 import com.company.callcenter.ui.OfflineAgentApp
 import com.company.callcenter.ui.OfflineViewModel
 import com.company.callcenter.ui.OfflineViewModelFactory
-import com.company.callcenter.ui.StartupAnnouncementGate
 import com.company.callcenter.ui.StartupAnnouncementDialog
-import com.company.callcenter.data.AppMode
-import com.company.callcenter.data.DialSource
-import com.company.callcenter.data.offline.OfflineDialAccessPolicy
-import com.company.callcenter.telephony.CallLaunchRoute
-import com.company.callcenter.telemetry.UsageTelemetryLocationPermissionPolicy
-import com.company.callcenter.update.AppUpdateException
-import com.company.callcenter.update.AppUpdateManager
+import com.company.callcenter.ui.StartupAnnouncementGate
 import com.company.callcenter.update.InstallLaunchResult
 import com.company.callcenter.update.StartupUpdateState
-import com.company.callcenter.update.UpdateCheckResult
-import com.company.callcenter.update.UpdateFailureReason
 import com.company.callcenter.update.UpdateGateScreen
-import com.company.callcenter.update.UpdatePolicy
 import com.company.callcenter.update.VerifiedApk
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     private val permissionsReady = mutableStateOf(false)
     private val locationPermissionStatus = mutableStateOf(LocationPermissionStatus.REQUESTABLE)
-    private val updateState = MutableStateFlow<StartupUpdateState>(StartupUpdateState.Checking)
-    private val updateManager by lazy { AppUpdateManager(applicationContext) }
-    private val announcementManager by lazy { AppAnnouncementManager(applicationContext) }
     private val appContainer by lazy { (application as CallCenterApplication).container }
-    private val announcement = mutableStateOf<AppAnnouncement?>(null)
-    private val announcementCheckFinished = mutableStateOf(false)
+    private val startupViewModel: MainStartupViewModel by viewModels {
+        MainStartupViewModelFactory(
+            appContainer::updateManager,
+            appContainer.announcementManager,
+        )
+    }
     private val viewModel: AgentViewModel by viewModels {
         AgentViewModelFactory(
             appContainer.repository,
@@ -76,14 +78,11 @@ class MainActivity : ComponentActivity() {
             appContainer.autoDialSettings,
         )
     }
-    private var updateJob: Job? = null
-    private var announcementCheckStarted = false
     private var applicationOperationsStarted = false
     private var dialCollectorStarted = false
-    private var pendingRecordingAuthorization: com.company.callcenter.data.DialAuthorization? = null
+    private var foregroundSyncHandled = false
+    private var recreatedFromConfigurationChange = false
     private var backgroundLockJob: Job? = null
-    private var pendingSystemManagedAuthorization: com.company.callcenter.data.DialAuthorization? = null
-    private var systemManagedCallWentToBackground = false
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
@@ -103,17 +102,17 @@ class MainActivity : ComponentActivity() {
     private val unknownSourcesLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
     ) {
-        val current = updateState.value
-        if (current is StartupUpdateState.PermissionRequired) {
-            updateState.value = current
+        val current = startupViewModel.updateState.value
+        if (current is StartupUpdateState.PermissionRequired && packageManager.canRequestPackageInstalls()) {
+            openInstaller(current.verifiedApk)
         }
     }
 
     private val recordingPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
-        val authorization = pendingRecordingAuthorization ?: return@registerForActivityResult
-        pendingRecordingAuthorization = null
+        val authorization = startupViewModel.pendingRecordingAuthorization ?: return@registerForActivityResult
+        startupViewModel.pendingRecordingAuthorization = null
         lifecycleScope.launch {
             continueDial(authorization, granted)
         }
@@ -127,86 +126,99 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        recreatedFromConfigurationChange = savedInstanceState != null
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT),
+        )
         permissionsReady.value = requiredPermissionsGranted()
         refreshLocationPermissionStatus()
         setContent {
-            val startupState = updateState.collectAsStateWithLifecycle().value
+            val startupState = startupViewModel.updateState.collectAsStateWithLifecycle().value
+            val manualUpdateChecking = startupViewModel.manualUpdateChecking.collectAsStateWithLifecycle().value
+            val currentAnnouncement = startupViewModel.announcement.collectAsStateWithLifecycle().value
+            val announcementCheckFinished =
+                startupViewModel.announcementCheckFinished.collectAsStateWithLifecycle().value
             val appMode = appContainer.appModeStore.mode.collectAsStateWithLifecycle().value
             val telemetryEnabled = appContainer.usageTelemetry.enabled.collectAsStateWithLifecycle().value
             CallCenterTheme {
-                if (
-                    startupState == StartupUpdateState.Ready &&
-                    announcementCheckFinished.value &&
-                    announcement.value == null
-                ) {
-                    val requestCallPermissions = {
-                        permissionLauncher.launch(
-                            arrayOf(
-                                Manifest.permission.CALL_PHONE,
-                                Manifest.permission.READ_CALL_LOG,
-                                Manifest.permission.READ_PHONE_STATE,
-                            ),
+                Box(Modifier.fillMaxSize()) {
+                    if (
+                        startupState == StartupUpdateState.Ready &&
+                        announcementCheckFinished &&
+                        currentAnnouncement == null
+                    ) {
+                        val requestCallPermissions = {
+                            permissionLauncher.launch(
+                                arrayOf(
+                                    Manifest.permission.CALL_PHONE,
+                                    Manifest.permission.READ_CALL_LOG,
+                                    Manifest.permission.READ_PHONE_STATE,
+                                ),
+                            )
+                        }
+                        when (appMode) {
+                            null -> AppModeScreen(
+                                onOnline = { appContainer.appModeStore.select(AppMode.ONLINE) },
+                                onOffline = { appContainer.appModeStore.select(AppMode.OFFLINE) },
+                            )
+                            AppMode.ONLINE -> AgentApp(
+                                viewModel = viewModel,
+                                permissionsGranted = permissionsReady.value,
+                                requestPermissions = requestCallPermissions,
+                                locationPermissionStatus = locationPermissionStatus.value,
+                                requestLocationPermission = ::requestLocationPermissionFromSettings,
+                                telemetryAvailable = appContainer.usageTelemetry.isAvailable,
+                                telemetryEnabled = telemetryEnabled,
+                                onTelemetryEnabledChange = ::setTelemetryEnabled,
+                                onCheckForUpdate = startupViewModel::checkForUpdateFromSettings,
+                                onUseOffline = {
+                                    if (!viewModel.state.value.loading && !viewModel.state.value.hasPendingCall) {
+                                        appContainer.appModeStore.select(AppMode.OFFLINE)
+                                    }
+                                },
+                            )
+                            AppMode.OFFLINE -> OfflineAgentApp(
+                                viewModel = offlineViewModel,
+                                permissionsGranted = permissionsReady.value,
+                                requestPermissions = requestCallPermissions,
+                                locationPermissionStatus = locationPermissionStatus.value,
+                                requestLocationPermission = ::requestLocationPermissionFromSettings,
+                                telemetryAvailable = appContainer.usageTelemetry.isAvailable,
+                                telemetryEnabled = telemetryEnabled,
+                                onTelemetryEnabledChange = ::setTelemetryEnabled,
+                                onCheckForUpdate = startupViewModel::checkForUpdateFromSettings,
+                                onUseOnline = {
+                                    if (!offlineViewModel.state.value.loading && !offlineViewModel.state.value.hasPendingCall) {
+                                        offlineViewModel.lock()
+                                        appContainer.appModeStore.select(AppMode.ONLINE)
+                                    }
+                                },
+                            )
+                        }
+                        if (manualUpdateChecking) {
+                            BlockingLoadingOverlay("正在检查版本更新…")
+                        }
+                    } else if (startupState != StartupUpdateState.Ready) {
+                        UpdateGateScreen(
+                            state = startupState,
+                            onRetry = startupViewModel::retryUpdateCheck,
+                            onContinueInstallation = ::openInstaller,
                         )
+                    } else {
+                        StartupAnnouncementGate(checking = !announcementCheckFinished)
                     }
-                    when (appMode) {
-                        null -> AppModeScreen(
-                            onOnline = { appContainer.appModeStore.select(AppMode.ONLINE) },
-                            onOffline = { appContainer.appModeStore.select(AppMode.OFFLINE) },
-                        )
-                        AppMode.ONLINE -> AgentApp(
-                            viewModel = viewModel,
-                            permissionsGranted = permissionsReady.value,
-                            requestPermissions = requestCallPermissions,
-                            locationPermissionStatus = locationPermissionStatus.value,
-                            requestLocationPermission = ::requestLocationPermissionFromSettings,
-                            telemetryAvailable = appContainer.usageTelemetry.isAvailable,
-                            telemetryEnabled = telemetryEnabled,
-                            onTelemetryEnabledChange = ::setTelemetryEnabled,
-                            onCheckForUpdate = ::checkForUpdateFromSettings,
-                            onUseOffline = {
-                                if (!viewModel.state.value.loading && !viewModel.state.value.hasPendingCall) {
-                                    appContainer.appModeStore.select(AppMode.OFFLINE)
-                                }
-                            },
-                        )
-                        AppMode.OFFLINE -> OfflineAgentApp(
-                            viewModel = offlineViewModel,
-                            permissionsGranted = permissionsReady.value,
-                            requestPermissions = requestCallPermissions,
-                            locationPermissionStatus = locationPermissionStatus.value,
-                            requestLocationPermission = ::requestLocationPermissionFromSettings,
-                            telemetryAvailable = appContainer.usageTelemetry.isAvailable,
-                            telemetryEnabled = telemetryEnabled,
-                            onTelemetryEnabledChange = ::setTelemetryEnabled,
-                            onCheckForUpdate = ::checkForUpdateFromSettings,
-                            onUseOnline = {
-                                if (!offlineViewModel.state.value.loading && !offlineViewModel.state.value.hasPendingCall) {
-                                    offlineViewModel.lock()
-                                    appContainer.appModeStore.select(AppMode.ONLINE)
-                                }
-                            },
-                        )
-                    }
-                } else if (startupState != StartupUpdateState.Ready) {
-                    UpdateGateScreen(
-                        state = startupState,
-                        onRetry = ::beginUpdateCheck,
-                        onContinueInstallation = ::openInstaller,
-                    )
-                } else {
-                    StartupAnnouncementGate(checking = !announcementCheckFinished.value)
-                }
-                if (startupState == StartupUpdateState.Ready) {
-                    announcement.value?.let { current ->
-                        StartupAnnouncementDialog(
-                            announcement = current,
-                            onRead = {
-                                if (announcementManager.markRead(current)) {
-                                    announcement.value = null
-                                    startApplicationOperationsIfAllowed()
-                                }
-                            },
-                        )
+                    if (startupState == StartupUpdateState.Ready) {
+                        currentAnnouncement?.let { current ->
+                            StartupAnnouncementDialog(
+                                announcement = current,
+                                onRead = {
+                                    if (startupViewModel.markAnnouncementRead(current)) {
+                                        startApplicationOperationsIfAllowed()
+                                    }
+                                },
+                            )
+                        }
                     }
                 }
             }
@@ -220,8 +232,32 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
-        beginAnnouncementCheck()
-        beginUpdateCheck()
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                combine(
+                    startupViewModel.updateState,
+                    startupViewModel.announcementCheckFinished,
+                    startupViewModel.announcement,
+                ) { state, finished, current ->
+                    state == StartupUpdateState.Ready && finished && current == null
+                }.collect { ready ->
+                    if (ready) startApplicationOperationsIfAllowed()
+                }
+            }
+        }
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                startupViewModel.installRequests.collect(::openInstaller)
+            }
+        }
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                startupViewModel.toastMessages.collect { message ->
+                    Toast.makeText(this@MainActivity, message, Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+        startupViewModel.beginStartupChecksIfNeeded()
     }
 
     override fun onResume() {
@@ -230,35 +266,29 @@ class MainActivity : ComponentActivity() {
         backgroundLockJob = null
         permissionsReady.value = requiredPermissionsGranted()
         refreshLocationPermissionStatus()
-        if (applicationOperationsStarted) {
-            viewModel.refreshSimConfiguration()
-            offlineViewModel.refreshSimConfiguration()
-            if (appContainer.appModeStore.mode.value == AppMode.OFFLINE) {
-                appContainer.offlineRepository.lockIfBackgroundTimeout(OFFLINE_AUTO_LOCK_MILLIS)
-            }
-            when (appContainer.appModeStore.mode.value) {
-                AppMode.ONLINE -> viewModel.onReturnedToForeground()
-                AppMode.OFFLINE -> offlineViewModel.onReturnedToForeground()
-                null -> Unit
-            }
-            settleReturnedSystemManagedCall()
-            requestLocationPermissionIfNeeded()
+        if (applicationOperationsStarted && !foregroundSyncHandled) {
+            handleForegroundEntry(isConfigurationRecreation = false)
         }
     }
 
     override fun onStop() {
-        if (pendingSystemManagedAuthorization != null) {
-            systemManagedCallWentToBackground = true
+        if (startupViewModel.pendingSystemManagedAuthorization != null && !isChangingConfigurations) {
+            startupViewModel.systemManagedCallWentToBackground = true
         }
-        viewModel.onMovedToBackground()
-        offlineViewModel.onMovedToBackground()
-        if (appContainer.appModeStore.mode.value == AppMode.OFFLINE) {
-            appContainer.offlineRepository.markBackgrounded()
-            backgroundLockJob?.cancel()
-            backgroundLockJob = lifecycleScope.launch {
-                delay(OFFLINE_AUTO_LOCK_MILLIS)
-                if (appContainer.appModeStore.mode.value == AppMode.OFFLINE) {
-                    offlineViewModel.lock()
+        if (!isChangingConfigurations) {
+            foregroundSyncHandled = false
+            if (applicationOperationsStarted) {
+                viewModel.onMovedToBackground()
+                offlineViewModel.onMovedToBackground()
+            }
+            if (appContainer.appModeStore.mode.value == AppMode.OFFLINE) {
+                appContainer.offlineRepository.markBackgrounded()
+                backgroundLockJob?.cancel()
+                backgroundLockJob = lifecycleScope.launch {
+                    delay(OFFLINE_AUTO_LOCK_MILLIS)
+                    if (appContainer.appModeStore.mode.value == AppMode.OFFLINE) {
+                        offlineViewModel.lock()
+                    }
                 }
             }
         }
@@ -270,141 +300,66 @@ class MainActivity : ComponentActivity() {
         super.onDestroy()
     }
 
-    private fun beginUpdateCheck() {
-        if (updateJob?.isActive == true) return
-        if (UpdatePolicy.isCheckDisabled(BuildConfig.DEBUG, BuildConfig.UPDATE_MANIFEST_URL)) {
-            // Open-source Debug builds have no organization-specific release feed.
-            // A Release build is rejected by Gradle unless the feed is configured.
-            unlockApplication()
-            return
-        }
-        updateState.value = StartupUpdateState.Checking
-        updateJob = lifecycleScope.launch {
-            try {
-                when (val result = updateManager.checkForUpdate()) {
-                    UpdateCheckResult.UpToDate -> unlockApplication()
-                    is UpdateCheckResult.UpdateRequired -> downloadAndInstall(result.release)
-                }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failure: Throwable) {
-                updateState.value = StartupUpdateState.Failed(failure.toUpdateMessage())
-            }
-        }
-    }
-
-    private fun checkForUpdateFromSettings() {
-        if (updateJob?.isActive == true) return
-        updateJob = lifecycleScope.launch {
-            updateState.value = StartupUpdateState.Checking
-            try {
-                when (val result = updateManager.checkForUpdate()) {
-                    UpdateCheckResult.UpToDate -> {
-                        updateState.value = StartupUpdateState.Ready
-                        Toast.makeText(
-                            this@MainActivity,
-                            "当前已是最新版本 ${BuildConfig.VERSION_NAME}",
-                            Toast.LENGTH_SHORT,
-                        ).show()
-                    }
-                    is UpdateCheckResult.UpdateRequired -> downloadAndInstall(result.release)
-                }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failure: Throwable) {
-                updateState.value = StartupUpdateState.Ready
-                Toast.makeText(
-                    this@MainActivity,
-                    failure.toUpdateMessage(),
-                    Toast.LENGTH_LONG,
-                ).show()
-            }
-        }
-    }
-
-    private suspend fun downloadAndInstall(release: com.company.callcenter.update.AppRelease) {
-        updateState.value = StartupUpdateState.Downloading(release, 0)
-        var lastReportedBytes = 0L
-        val verifiedApk = try {
-            updateManager.downloadAndVerify(release) { downloaded, total ->
-                if (downloaded == total || downloaded - lastReportedBytes >= PROGRESS_STEP_BYTES) {
-                    lastReportedBytes = downloaded
-                    val percent = ((downloaded * 100) / total).toInt().coerceIn(0, 100)
-                    updateState.value = StartupUpdateState.Downloading(release, percent)
-                }
-            }
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (failure: Throwable) {
-            updateState.value = StartupUpdateState.Failed(failure.toUpdateMessage())
-            return
-        }
-        openInstaller(verifiedApk)
-    }
-
     private fun openInstaller(verifiedApk: VerifiedApk) {
-        runCatching { updateManager.launchInstaller(verifiedApk) }
+        runCatching { appContainer.updateManager.launchInstaller(verifiedApk) }
             .onSuccess { result ->
                 when (result) {
                     InstallLaunchResult.InstallerOpened -> {
-                        updateState.value = StartupUpdateState.InstallationPending(verifiedApk)
+                        startupViewModel.onInstallerOpened(verifiedApk)
                     }
                     is InstallLaunchResult.PermissionRequired -> {
-                        updateState.value = StartupUpdateState.PermissionRequired(verifiedApk)
+                        startupViewModel.onInstallerPermissionRequired(verifiedApk)
                         runCatching { unknownSourcesLauncher.launch(result.settingsIntent) }
-                            .onFailure { failure ->
-                                updateState.value = StartupUpdateState.Failed(failure.toUpdateMessage())
-                            }
+                            .onFailure(startupViewModel::onUpdateFailure)
                     }
                 }
             }
-            .onFailure { failure ->
-                updateState.value = StartupUpdateState.Failed(failure.toUpdateMessage())
-            }
-    }
-
-    private fun unlockApplication() {
-        updateState.value = StartupUpdateState.Ready
-        startApplicationOperationsIfAllowed()
+            .onFailure(startupViewModel::onUpdateFailure)
     }
 
     private fun startApplicationOperationsIfAllowed() {
         if (
             applicationOperationsStarted ||
-            updateState.value != StartupUpdateState.Ready ||
-            !announcementCheckFinished.value ||
-            announcement.value != null
+            startupViewModel.updateState.value != StartupUpdateState.Ready ||
+            !startupViewModel.announcementCheckFinished.value ||
+            startupViewModel.announcement.value != null
         ) {
             return
         }
         applicationOperationsStarted = true
+        startDialCollector()
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                appContainer.appModeStore.mode.collect { mode ->
+                    if (mode == AppMode.ONLINE) {
+                        viewModel.setHostForeground(true)
+                    }
+                }
+            }
+        }
+        val isConfigRecreation = recreatedFromConfigurationChange
+        recreatedFromConfigurationChange = false
+        handleForegroundEntry(isConfigurationRecreation = isConfigRecreation)
+    }
+
+    private fun handleForegroundEntry(isConfigurationRecreation: Boolean) {
+        foregroundSyncHandled = true
+        viewModel.refreshSimConfiguration()
+        offlineViewModel.refreshSimConfiguration()
         if (appContainer.appModeStore.mode.value == AppMode.OFFLINE) {
             appContainer.offlineRepository.lockIfBackgroundTimeout(OFFLINE_AUTO_LOCK_MILLIS)
         }
-        startDialCollector()
-        when (appContainer.appModeStore.mode.value) {
-            AppMode.ONLINE -> viewModel.onReturnedToForeground()
-            AppMode.OFFLINE -> offlineViewModel.onReturnedToForeground()
-            null -> Unit
-        }
-        requestLocationPermissionIfNeeded()
-    }
-
-    private fun beginAnnouncementCheck() {
-        if (announcementCheckStarted) return
-        announcementCheckStarted = true
-        lifecycleScope.launch {
-            try {
-                announcement.value = announcementManager.fetchUnread()
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-                // The announcement service is best-effort and must not block calling when unavailable.
-            } finally {
-                announcementCheckFinished.value = true
-                startApplicationOperationsIfAllowed()
+        if (!isConfigurationRecreation) {
+            when (appContainer.appModeStore.mode.value) {
+                AppMode.ONLINE -> viewModel.onReturnedToForeground()
+                AppMode.OFFLINE -> offlineViewModel.onReturnedToForeground()
+                null -> Unit
             }
+        } else if (appContainer.appModeStore.mode.value == AppMode.ONLINE) {
+            viewModel.setHostForeground(true)
         }
+        settleReturnedSystemManagedCall()
+        requestLocationPermissionIfNeeded()
     }
 
     private fun startDialCollector() {
@@ -418,7 +373,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private suspend fun consumeDialAuthorization(authorization: com.company.callcenter.data.DialAuthorization) {
+    private suspend fun consumeDialAuthorization(authorization: DialAuthorization) {
         if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) || !isAuthorizationUsable(authorization)) {
             cancelAuthorization(authorization)
             return
@@ -426,12 +381,12 @@ class MainActivity : ComponentActivity() {
         handleDialAuthorization(authorization)
     }
 
-    private suspend fun handleDialAuthorization(authorization: com.company.callcenter.data.DialAuthorization) {
+    private suspend fun handleDialAuthorization(authorization: DialAuthorization) {
         if (
             authorization.recordingRequested &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
         ) {
-            pendingRecordingAuthorization = authorization
+            startupViewModel.pendingRecordingAuthorization = authorization
             recordingPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
         } else {
             continueDial(authorization, granted = true)
@@ -439,7 +394,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private suspend fun continueDial(
-        authorization: com.company.callcenter.data.DialAuthorization,
+        authorization: DialAuthorization,
         granted: Boolean,
     ) {
         if (!isAuthorizationUsable(authorization)) {
@@ -462,8 +417,8 @@ class MainActivity : ComponentActivity() {
             return
         }
         if (authorization.systemManagedRouting) {
-            pendingSystemManagedAuthorization = authorization
-            systemManagedCallWentToBackground = false
+            startupViewModel.pendingSystemManagedAuthorization = authorization
+            startupViewModel.systemManagedCallWentToBackground = false
         }
         appContainer.usageTelemetry.captureLocationOnFirstCall()
         runCatching { appContainer.simCallManager.placeCall(authorization.phone) }
@@ -471,15 +426,15 @@ class MainActivity : ComponentActivity() {
                 if (route == CallLaunchRoute.SYSTEM_MANAGED) {
                     // The SIM state may change between authorization and launch.
                     // Trust the actual launch route for result-collection fallback.
-                    pendingSystemManagedAuthorization = authorization
+                    startupViewModel.pendingSystemManagedAuthorization = authorization
                 } else {
-                    pendingSystemManagedAuthorization = null
-                    systemManagedCallWentToBackground = false
+                    startupViewModel.pendingSystemManagedAuthorization = null
+                    startupViewModel.systemManagedCallWentToBackground = false
                 }
             }
             .onFailure { failure ->
-                pendingSystemManagedAuthorization = null
-                systemManagedCallWentToBackground = false
+                startupViewModel.pendingSystemManagedAuthorization = null
+                startupViewModel.systemManagedCallWentToBackground = false
                 if (authorization.source == DialSource.ONLINE) {
                     appContainer.repository.discardRecording()
                     viewModel.reportDialLaunchFailure(authorization.attemptId, failure)
@@ -490,10 +445,10 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun settleReturnedSystemManagedCall() {
-        val authorization = pendingSystemManagedAuthorization ?: return
-        if (!systemManagedCallWentToBackground) return
-        pendingSystemManagedAuthorization = null
-        systemManagedCallWentToBackground = false
+        val authorization = startupViewModel.pendingSystemManagedAuthorization ?: return
+        if (!startupViewModel.systemManagedCallWentToBackground) return
+        startupViewModel.pendingSystemManagedAuthorization = null
+        startupViewModel.systemManagedCallWentToBackground = false
         lifecycleScope.launch {
             // System-managed dialers often update CallLog shortly after returning.
             delay(SYSTEM_MANAGED_RESULT_GRACE_MILLIS)
@@ -511,7 +466,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun isAuthorizationUsable(authorization: com.company.callcenter.data.DialAuthorization): Boolean =
+    private fun isAuthorizationUsable(authorization: DialAuthorization): Boolean =
         when (authorization.source) {
             DialSource.ONLINE -> appContainer.appModeStore.mode.value == AppMode.ONLINE &&
                 appContainer.repository.isLoggedIn
@@ -521,23 +476,13 @@ class MainActivity : ComponentActivity() {
             )
         }
 
-    private suspend fun cancelAuthorization(authorization: com.company.callcenter.data.DialAuthorization) {
+    private suspend fun cancelAuthorization(authorization: DialAuthorization) {
         if (authorization.source == DialSource.ONLINE) {
             appContainer.repository.discardRecording()
             runCatching { appContainer.repository.cancelFailedCallAttempt(authorization.attemptId) }
         } else {
             appContainer.offlineRepository.cancelFailedCallAttempt(authorization.attemptId)
         }
-    }
-
-    private fun Throwable.toUpdateMessage(): String = when ((this as? AppUpdateException)?.reason) {
-        UpdateFailureReason.NETWORK -> "无法连接更新服务器，请检查网络后重试"
-        UpdateFailureReason.INVALID_METADATA -> "更新信息无效，请联系管理员"
-        UpdateFailureReason.DOWNLOAD_FAILED -> "安装包下载失败，请重试"
-        UpdateFailureReason.INTEGRITY_FAILED -> "安装包校验失败，请联系管理员"
-        UpdateFailureReason.INVALID_APK -> "安装包签名或版本不正确，请联系管理员"
-        UpdateFailureReason.INSTALLER_UNAVAILABLE -> "手机未找到可用的系统安装器"
-        null -> "更新检查失败，请重试"
     }
 
     private fun requiredPermissionsGranted(): Boolean {
@@ -629,7 +574,6 @@ class MainActivity : ComponentActivity() {
 
     private companion object {
         const val LOG_TAG = "CallCenterActivity"
-        const val PROGRESS_STEP_BYTES = 256L * 1024L
         const val OFFLINE_AUTO_LOCK_MILLIS = 60L * 60L * 1_000L
         const val SYSTEM_MANAGED_RESULT_GRACE_MILLIS = 5_000L
     }

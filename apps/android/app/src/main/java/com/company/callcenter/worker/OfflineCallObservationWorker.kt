@@ -1,6 +1,7 @@
 package com.company.callcenter.worker
 
 import android.content.Context
+import android.util.Log
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import com.company.callcenter.CallCenterApplication
@@ -20,8 +21,13 @@ class OfflineCallObservationWorker(
             Result.success()
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (_: Throwable) {
+        } catch (failure: Exception) {
+            Log.w(LOG_TAG, "Offline observation worker failed: ${failure.javaClass.simpleName}")
             Result.retry()
         }
+    }
+
+    private companion object {
+        const val LOG_TAG = "OfflineCallWorker"
     }
 }

@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -17,6 +18,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AccountCircle
@@ -35,7 +37,6 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
@@ -62,10 +63,12 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
@@ -128,7 +131,12 @@ private fun LoginScreen(
     var username by remember { mutableStateOf(BuildConfig.DEBUG_AGENT_USERNAME) }
     var password by remember { mutableStateOf(BuildConfig.DEBUG_AGENT_PASSWORD) }
     val serverError = state.serverConnection.error
-    Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+    val canSubmit = serverAddress.isNotBlank() && username.isNotBlank() &&
+        password.isNotBlank() && !state.loading
+    Box(
+        Modifier.fillMaxSize().safeDrawingPadding().padding(24.dp),
+        contentAlignment = Alignment.Center,
+    ) {
         Column(
             Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(16.dp),
@@ -146,7 +154,7 @@ private fun LoginScreen(
                     else Text("支持填写域名或完整地址")
                 },
                 isError = serverError != null,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Next),
                 singleLine = true,
                 enabled = !state.loading,
                 modifier = Modifier.fillMaxWidth(),
@@ -155,14 +163,21 @@ private fun LoginScreen(
                 value = username,
                 onValueChange = { username = it },
                 label = { Text("坐席账号") },
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
                 singleLine = true,
+                enabled = !state.loading,
                 modifier = Modifier.fillMaxWidth(),
             )
             OutlinedTextField(
                 value = password,
                 onValueChange = { password = it },
                 label = { Text("密码") },
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = {
+                    if (canSubmit) onLogin(serverAddress, username, password)
+                }),
                 singleLine = true,
+                enabled = !state.loading,
                 visualTransformation = PasswordVisualTransformation(),
                 modifier = Modifier.fillMaxWidth(),
             )
@@ -179,22 +194,17 @@ private fun LoginScreen(
             }
             Button(
                 onClick = { onLogin(serverAddress, username, password) },
-                enabled = serverAddress.isNotBlank() && username.isNotBlank() &&
-                    password.isNotBlank() && !state.loading,
+                enabled = canSubmit,
                 modifier = Modifier.fillMaxWidth().height(48.dp),
                 shape = RoundedCornerShape(8.dp),
             ) {
-                if (state.loading) {
-                    CircularProgressIndicator(strokeWidth = 2.dp)
-                } else {
-                    Text(
-                        if (state.serverConnection.status == ServerConnectionStatus.INVALID) {
-                            "重新连接并登录"
-                        } else {
-                            "连接并登录"
-                        },
-                    )
-                }
+                Text(
+                    if (state.serverConnection.status == ServerConnectionStatus.INVALID) {
+                        "重新连接并登录"
+                    } else {
+                        "连接并登录"
+                    },
+                )
             }
             OutlinedButton(
                 onClick = onUseOffline,
@@ -223,7 +233,7 @@ private fun MainScreen(
     onCheckForUpdate: () -> Unit,
     onUseOffline: () -> Unit,
 ) {
-    var tab by remember { mutableIntStateOf(0) }
+    var tab by rememberSaveable { mutableIntStateOf(0) }
     var showRecoveryConfirmation by remember { mutableStateOf(false) }
     val snackbars = remember { SnackbarHostState() }
     LaunchedEffect(tab) {
@@ -489,7 +499,14 @@ private fun HistoryList(
                     Text("${call.phoneMasked} · ${formatTime(call.startedAt)}", style = MaterialTheme.typography.bodySmall)
                 }
                 Column(horizontalAlignment = Alignment.End) {
-                    Text(if (call.durationSeconds != null) "${call.durationSeconds} 秒" else "待核验")
+                    Text(
+                        when (call.status) {
+                            "CONNECTED" -> "${call.durationSeconds ?: 0} 秒"
+                            "NOT_CONNECTED" -> "未接通"
+                            "UNKNOWN" -> "未知"
+                            else -> if (call.durationSeconds != null) "${call.durationSeconds} 秒" else "待核验"
+                        },
+                    )
                     IconButton(onClick = { onRevealPhone(call.attemptId) }) {
                         Icon(Icons.Outlined.Visibility, contentDescription = "查看完整号码")
                     }
@@ -645,6 +662,8 @@ private fun EmptyState(title: String, detail: String) {
     }
 }
 
-private fun formatTime(epochMillis: Long): String = DateTimeFormatter.ofPattern("MM-dd HH:mm")
+private val onlineTimeFormatter = DateTimeFormatter.ofPattern("MM-dd HH:mm")
     .withZone(ZoneId.of("Asia/Shanghai"))
-    .format(Instant.ofEpochMilli(epochMillis))
+
+private fun formatTime(epochMillis: Long): String =
+    onlineTimeFormatter.format(Instant.ofEpochMilli(epochMillis))

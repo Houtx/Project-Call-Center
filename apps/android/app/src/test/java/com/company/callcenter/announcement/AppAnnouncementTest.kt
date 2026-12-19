@@ -4,6 +4,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Test
+import java.io.ByteArrayInputStream
 import java.io.IOException
 
 class AppAnnouncementTest {
@@ -60,5 +61,20 @@ class AppAnnouncementTest {
         assertEquals(true, AnnouncementReadPolicy.isRead(firstRevision, storedId = 7, storedRevision = 1))
         assertEquals(false, AnnouncementReadPolicy.isRead(secondRevision, storedId = 7, storedRevision = 1))
         assertEquals(false, AnnouncementReadPolicy.isRead(firstRevision, storedId = 8, storedRevision = 1))
+    }
+
+    @Test
+    fun `bounded stream reader rejects oversized announcement payloads`() {
+        val withinLimit = "a".repeat(128)
+        assertEquals(
+            withinLimit,
+            AppAnnouncementManager.readLimitedUtf8(ByteArrayInputStream(withinLimit.toByteArray()), maxBytes = 128),
+        )
+        assertThrows(IOException::class.java) {
+            AppAnnouncementManager.readLimitedUtf8(
+                ByteArrayInputStream("a".repeat(129).toByteArray()),
+                maxBytes = 128,
+            )
+        }
     }
 }

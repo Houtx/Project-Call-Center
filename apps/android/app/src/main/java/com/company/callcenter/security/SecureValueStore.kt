@@ -4,6 +4,8 @@ import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import android.util.Log
+import java.security.GeneralSecurityException
 import java.security.KeyStore
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -22,11 +24,39 @@ class SecureValueStore(context: Context) {
         }
     }
 
-    fun get(name: String): String? = preferences.getString(name, null)?.let(::decrypt)
+    fun putAll(values: Map<String, String?>) {
+        if (values.isEmpty()) return
+        val editor = preferences.edit()
+        values.forEach { (name, value) ->
+            if (value == null) editor.remove(name) else editor.putString(name, encrypt(value))
+        }
+        editor.apply()
+    }
+
+    fun removeAll(names: Collection<String>) {
+        if (names.isEmpty()) return
+        val editor = preferences.edit()
+        names.forEach(editor::remove)
+        editor.apply()
+    }
+
+    fun get(name: String): String? {
+        val raw = preferences.getString(name, null) ?: return null
+        return try {
+            decrypt(raw)
+        } catch (failure: GeneralSecurityException) {
+            Log.w(LOG_TAG, "Unable to decrypt stored entry '$name': ${failure.javaClass.simpleName}")
+            preferences.edit().remove(name).apply()
+            null
+        } catch (failure: IllegalArgumentException) {
+            Log.w(LOG_TAG, "Stored entry '$name' is malformed: ${failure.javaClass.simpleName}")
+            preferences.edit().remove(name).apply()
+            null
+        }
+    }
 
     fun clearSession() {
-        listOf("access_token", "refresh_token", "access_expires_at", "sync_cursor", "display_name")
-            .forEach { preferences.edit().remove(it).apply() }
+        removeAll(SESSION_KEYS)
     }
 
     fun encrypt(value: String): String {
@@ -38,6 +68,7 @@ class SecureValueStore(context: Context) {
 
     fun decrypt(value: String): String {
         val payload = Base64.decode(value, Base64.NO_WRAP)
+        require(payload.size > IV_SIZE) { "Encrypted payload is too short" }
         val iv = payload.copyOfRange(0, IV_SIZE)
         val ciphertext = payload.copyOfRange(IV_SIZE, payload.size)
         val cipher = Cipher.getInstance(TRANSFORMATION)
@@ -63,8 +94,10 @@ class SecureValueStore(context: Context) {
     }
 
     private companion object {
+        const val LOG_TAG = "CallCenterSecureStore"
         const val KEY_ALIAS = "call_center_local_key_v1"
         const val TRANSFORMATION = "AES/GCM/NoPadding"
         const val IV_SIZE = 12
+        val SESSION_KEYS = listOf("access_token", "refresh_token", "access_expires_at", "sync_cursor", "display_name")
     }
 }

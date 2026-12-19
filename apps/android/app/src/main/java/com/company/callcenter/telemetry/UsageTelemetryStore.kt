@@ -91,10 +91,11 @@ internal class UsageTelemetryStore(context: Context) :
         try {
             val inserted = writableDatabase.compileStatement(
                 "INSERT OR IGNORE INTO counted_events(event_hash, recorded_at) VALUES (?, ?)",
-            ).apply {
-                bindString(1, eventHash(eventId))
-                bindLong(2, recordedAt)
-            }.executeInsert()
+            ).use { statement ->
+                statement.bindString(1, eventHash(eventId))
+                statement.bindLong(2, recordedAt)
+                statement.executeInsert()
+            }
             if (inserted == -1L) return
             writableDatabase.execSQL(
                 """

@@ -16,6 +16,9 @@ class OfflineAccessStore(
 ) {
     private val secure = SecureValueStore(context)
     private val preferences = context.getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE)
+    private val phoneHashKeyLock = Any()
+    @Volatile
+    private var cachedPhoneHashKeySpec: SecretKeySpec? = null
 
     val isConfigured: Boolean
         get() = loadPasswordRecord() != null
@@ -32,7 +35,7 @@ class OfflineAccessStore(
         check(!isConfigured) { "离线密码已经设置" }
         savePasswordRecord(passwordHasher.create(password))
         resetFailures()
-        phoneHashKey()
+        phoneHashKeySpec()
     }
 
     fun verifyPassword(password: String): OfflineUnlockResult {
@@ -71,11 +74,18 @@ class OfflineAccessStore(
     }
 
     fun clearPassword() {
-        secure.put(PASSWORD_SALT_KEY, null)
-        secure.put(PASSWORD_HASH_KEY, null)
-        secure.put(PASSWORD_ITERATIONS_KEY, null)
-        secure.put(PHONE_HASH_KEY, null)
-        preferences.edit().clear().apply()
+        synchronized(phoneHashKeyLock) {
+            cachedPhoneHashKeySpec = null
+            secure.removeAll(
+                listOf(
+                    PASSWORD_SALT_KEY,
+                    PASSWORD_HASH_KEY,
+                    PASSWORD_ITERATIONS_KEY,
+                    PHONE_HASH_KEY,
+                ),
+            )
+            preferences.edit().clear().apply()
+        }
     }
 
     fun encrypt(value: String): String = secure.encrypt(value)
@@ -84,14 +94,18 @@ class OfflineAccessStore(
 
     fun phoneHash(normalizedPhone: String): String {
         val mac = Mac.getInstance("HmacSHA256")
-        mac.init(SecretKeySpec(phoneHashKey(), "HmacSHA256"))
+        mac.init(phoneHashKeySpec())
         return mac.doFinal(normalizedPhone.toByteArray(Charsets.UTF_8)).toHex()
     }
 
     private fun savePasswordRecord(record: OfflinePasswordRecord) {
-        secure.put(PASSWORD_SALT_KEY, Base64.getEncoder().encodeToString(record.salt))
-        secure.put(PASSWORD_HASH_KEY, Base64.getEncoder().encodeToString(record.hash))
-        secure.put(PASSWORD_ITERATIONS_KEY, record.iterations.toString())
+        secure.putAll(
+            mapOf(
+                PASSWORD_SALT_KEY to Base64.getEncoder().encodeToString(record.salt),
+                PASSWORD_HASH_KEY to Base64.getEncoder().encodeToString(record.hash),
+                PASSWORD_ITERATIONS_KEY to record.iterations.toString(),
+            ),
+        )
     }
 
     private fun loadPasswordRecord(): OfflinePasswordRecord? {
@@ -109,6 +123,15 @@ class OfflineAccessStore(
         val key = ByteArray(HASH_KEY_BYTES).also(SecureRandom()::nextBytes)
         secure.put(PHONE_HASH_KEY, Base64.getEncoder().encodeToString(key))
         return key
+    }
+
+    private fun phoneHashKeySpec(): SecretKeySpec {
+        cachedPhoneHashKeySpec?.let { return it }
+        return synchronized(phoneHashKeyLock) {
+            cachedPhoneHashKeySpec ?: SecretKeySpec(phoneHashKey(), "HmacSHA256").also {
+                cachedPhoneHashKeySpec = it
+            }
+        }
     }
 
     private fun decodeBase64(value: String): ByteArray? = runCatching {

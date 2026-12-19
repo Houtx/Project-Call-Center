@@ -1,12 +1,13 @@
 package com.company.callcenter.worker
 
 import android.content.Context
+import android.util.Log
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import com.company.callcenter.BuildConfig
 import com.company.callcenter.CallCenterApplication
 import com.company.callcenter.data.AppMode
-import com.company.callcenter.update.AppUpdateManager
+import com.company.callcenter.data.remote.ApiRequestException
 import com.company.callcenter.update.UpdateCheckResult
 import com.company.callcenter.update.UpdatePolicy
 import kotlinx.coroutines.CancellationException
@@ -24,7 +25,7 @@ class CallObservationWorker(
                 BuildConfig.UPDATE_MANIFEST_URL,
             )
             if (!updateCheckDisabled &&
-                AppUpdateManager(applicationContext).checkForUpdate() != UpdateCheckResult.UpToDate
+                container.updateManager.checkForUpdate() != UpdateCheckResult.UpToDate
             ) {
                 return Result.success()
             }
@@ -39,8 +40,20 @@ class CallObservationWorker(
             Result.success()
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (_: Throwable) {
+        } catch (failure: ApiRequestException) {
+            Log.w(LOG_TAG, "Online observation worker rejected (HTTP ${failure.statusCode})")
+            if (failure.statusCode in 400..499 && failure.statusCode != 408 && failure.statusCode != 429) {
+                Result.success()
+            } else {
+                Result.retry()
+            }
+        } catch (failure: Exception) {
+            Log.w(LOG_TAG, "Online observation worker failed: ${failure.javaClass.simpleName}")
             Result.retry()
         }
+    }
+
+    private companion object {
+        const val LOG_TAG = "CallObservationWorker"
     }
 }

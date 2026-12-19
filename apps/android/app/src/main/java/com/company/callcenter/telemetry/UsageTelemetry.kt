@@ -164,6 +164,7 @@ internal object UsageTelemetryLocationPermissionPolicy {
 class UsageTelemetry(
     context: Context,
     endpoint: String = BuildConfig.TELEMETRY_URL,
+    private val baseHttpClient: OkHttpClient? = null,
 ) {
     private val appContext = context.applicationContext
     private val normalizedEndpoint = endpoint.trim()
@@ -176,7 +177,7 @@ class UsageTelemetry(
     private var appMode: StateFlow<AppMode?>? = null
     val isAvailable: Boolean = UsageTelemetryPolicy.isValidEndpoint(normalizedEndpoint)
     private val client by lazy {
-        OkHttpClient.Builder()
+        (baseHttpClient?.newBuilder() ?: OkHttpClient.Builder())
             .retryOnConnectionFailure(false)
             .callTimeout(REQUEST_TIMEOUT_SECONDS, TimeUnit.SECONDS)
             .build()

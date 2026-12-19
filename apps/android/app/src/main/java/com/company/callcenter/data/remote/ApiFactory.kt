@@ -9,7 +9,11 @@ import retrofit2.converter.gson.GsonConverterFactory
 import retrofit2.http.GET
 import java.util.concurrent.TimeUnit
 
-class ApiFactory {
+class ApiFactory(
+    private val baseClient: OkHttpClient = OkHttpClient(),
+) {
+    private val gsonConverterFactory = GsonConverterFactory.create()
+
     @Volatile
     private var cachedApi: CachedApi? = null
 
@@ -28,8 +32,8 @@ class ApiFactory {
         val serverUrl = ServerEndpoint.normalize(rawAddress, allowCleartext = BuildConfig.DEBUG)
         val response = Retrofit.Builder()
             .baseUrl(serverUrl)
-            .client(buildClient(accessToken = null, timeoutSeconds = 8))
-            .addConverterFactory(GsonConverterFactory.create())
+            .client(buildClient(accessToken = null, connectTimeoutSeconds = 8, readTimeoutSeconds = 10))
+            .addConverterFactory(gsonConverterFactory)
             .build()
             .create(ServerProbeApi::class.java)
             .health()
@@ -47,17 +51,21 @@ class ApiFactory {
 
     private fun buildApi(serverUrl: String, accessToken: String?): CallCenterApi = Retrofit.Builder()
         .baseUrl(serverUrl)
-        .client(buildClient(accessToken = accessToken, timeoutSeconds = 15))
-        .addConverterFactory(GsonConverterFactory.create())
+        .client(buildClient(accessToken = accessToken, connectTimeoutSeconds = 15, readTimeoutSeconds = 30))
+        .addConverterFactory(gsonConverterFactory)
         .build()
         .create(CallCenterApi::class.java)
 
-    private fun buildClient(accessToken: String?, timeoutSeconds: Long): OkHttpClient {
+    private fun buildClient(
+        accessToken: String?,
+        connectTimeoutSeconds: Long,
+        readTimeoutSeconds: Long,
+    ): OkHttpClient {
         val logging = HttpLoggingInterceptor().apply {
             level = if (BuildConfig.DEBUG) HttpLoggingInterceptor.Level.BASIC else HttpLoggingInterceptor.Level.NONE
             redactHeader("Authorization")
         }
-        return OkHttpClient.Builder()
+        return baseClient.newBuilder()
             .addInterceptor { chain ->
                 val request = chain.request().newBuilder()
                     .header("Accept", "application/json, application/problem+json")
@@ -69,8 +77,8 @@ class ApiFactory {
                 chain.proceed(request)
             }
             .addInterceptor(logging)
-            .connectTimeout(timeoutSeconds, TimeUnit.SECONDS)
-            .readTimeout(30, TimeUnit.SECONDS)
+            .connectTimeout(connectTimeoutSeconds, TimeUnit.SECONDS)
+            .readTimeout(readTimeoutSeconds, TimeUnit.SECONDS)
             .build()
     }
 

@@ -20,6 +20,7 @@ import com.company.callcenter.data.remote.LoginDevice
 import com.company.callcenter.data.remote.RefreshTokenRequest
 import com.company.callcenter.data.remote.ApiFactory
 import com.company.callcenter.data.remote.ApiProblemParser
+import com.company.callcenter.data.remote.ApiRequestException
 import com.company.callcenter.data.remote.ServerEndpoint
 import com.company.callcenter.telephony.CallObservationPolicy
 import com.company.callcenter.telephony.CallLogReader
@@ -43,6 +44,7 @@ import retrofit2.HttpException
 import java.io.IOException
 import java.time.Instant
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
 
 enum class DialSource {
     ONLINE,
@@ -74,6 +76,8 @@ class CallCenterRepository(
 ) {
     private val tokenRefreshMutex = Mutex()
     private val serverConfigurationMutex = Mutex()
+    private val pendingCallMutex = Mutex()
+    private val sessionGeneration = AtomicLong(0L)
     private val defaultServerSuggestion = session.lastServerUrl
         ?: BuildConfig.DEFAULT_API_URL.trim().takeIf(String::isNotBlank)
     private val _serverConnection = MutableStateFlow(
@@ -97,8 +101,11 @@ class CallCenterRepository(
     val serverConnection: StateFlow<ServerConnectionState> = _serverConnection.asStateFlow()
     val maxCallAttempts: StateFlow<Int> = _maxCallAttempts.asStateFlow()
 
-    fun statistics(range: CallStatisticsRange): Flow<CallStatistics> =
-        dao.observeStatistics(range.sinceMillis(System.currentTimeMillis())).map { row ->
+    fun statistics(
+        range: CallStatisticsRange,
+        nowMillis: Long = System.currentTimeMillis(),
+    ): Flow<CallStatistics> =
+        dao.observeStatistics(range.sinceMillis(nowMillis)).map { row ->
             CallStatistics(
                 callCount = row.callCount,
                 customerCount = row.customerCount,
@@ -152,6 +159,9 @@ class CallCenterRepository(
                     _serverConnection.value = previousState
                     throw PendingCallsBlockServerChangeException(pendingCount, previousServerUrl)
                 }
+                sessionGeneration.incrementAndGet()
+                discardRecording()
+                callRecorder.cleanupOrphans(emptySet())
                 session.clearForServerChange()
                 dao.clearAll()
                 _maxCallAttempts.value = DEFAULT_MAX_CALL_ATTEMPTS
@@ -168,8 +178,12 @@ class CallCenterRepository(
         }
     }
 
-    suspend fun validateServerConfiguration(): String = withContext(Dispatchers.IO) {
-        serverConfigurationMutex.withLock { validateConfiguredServerLocked() }
+    suspend fun validateServerConfiguration(force: Boolean = false): String = withContext(Dispatchers.IO) {
+        val currentUrl = session.configuredServerUrl
+        if (!force && _serverConnection.value.status == ServerConnectionStatus.READY && currentUrl != null) {
+            return@withContext currentUrl
+        }
+        serverConfigurationMutex.withLock { validateConfiguredServerLocked(force) }
     }
 
     suspend fun login(username: String, password: String) = withContext(Dispatchers.IO) {
@@ -189,6 +203,7 @@ class CallCenterRepository(
                     ),
                 ),
             )
+            val generation = sessionGeneration.incrementAndGet()
             session.accessToken = response.accessToken
             session.refreshToken = response.refreshToken
             session.accessExpiresAt = System.currentTimeMillis() + response.expiresIn * 1_000L
@@ -200,17 +215,25 @@ class CallCenterRepository(
                 validateCompatibilityPolicy(policy)
                 response
             } catch (cancelled: CancellationException) {
-                session.clearAuthentication()
+                if (sessionGeneration.get() == generation) {
+                    session.clearAuthentication()
+                    apiFactory.invalidateCache()
+                }
                 throw cancelled
             } catch (error: Throwable) {
-                session.clearAuthentication()
+                if (sessionGeneration.get() == generation) {
+                    session.clearAuthentication()
+                    apiFactory.invalidateCache()
+                }
                 throw error
             }
         }
     }
 
-    suspend fun logout() {
+    suspend fun logout() = withContext(Dispatchers.IO) {
         serverConfigurationMutex.withLock {
+            sessionGeneration.incrementAndGet()
+            discardRecording()
             try {
                 val serverUrl = session.configuredServerUrl
                 val refreshToken = session.refreshToken
@@ -228,6 +251,7 @@ class CallCenterRepository(
                 session.clear()
                 apiFactory.invalidateCache()
                 dao.clearAll()
+                callRecorder.cleanupOrphans(emptySet())
                 _maxCallAttempts.value = DEFAULT_MAX_CALL_ATTEMPTS
             }
         }
@@ -238,21 +262,26 @@ class CallCenterRepository(
             if (session.accessToken != null && session.accessExpiresAt > System.currentTimeMillis() + 5 * 60_000L) {
                 return@withLock
             }
+            val generation = sessionGeneration.get()
             val refreshToken = session.refreshToken ?: return@withLock
             serverCall { api ->
                 api.refresh(RefreshTokenRequest(refreshToken)).also { response ->
-                    session.accessToken = response.accessToken
-                    session.refreshToken = response.refreshToken
-                    session.accessExpiresAt = System.currentTimeMillis() + response.expiresIn * 1_000L
-                    apiFactory.invalidateCache()
+                    if (sessionGeneration.get() == generation) {
+                        session.accessToken = response.accessToken
+                        session.refreshToken = response.refreshToken
+                        session.accessExpiresAt = System.currentTimeMillis() + response.expiresIn * 1_000L
+                        apiFactory.invalidateCache()
+                    }
                 }
             }
         }
     }
 
     suspend fun sync() = withContext(Dispatchers.IO) {
+        val generation = sessionGeneration.get()
         serverCall { api ->
             api.sync(session.syncCursor).also { response ->
+                if (sessionGeneration.get() != generation) return@also
                 _maxCallAttempts.value = response.maxCallAttempts.coerceIn(1, MAX_CALL_ATTEMPTS)
                 val upserts = response.changes.mapNotNull { change ->
                     if (change.operation != "UPSERT") return@mapNotNull null
@@ -354,77 +383,97 @@ class CallCenterRepository(
     }
 
     suspend fun settleUnobservedCallAttempt(attemptId: String): Boolean = withContext(Dispatchers.IO) {
-        val completed = serverConfigurationMutex.withLock {
-            if (session.accessToken == null) return@withLock false
-            val response = runCatching {
-                serverCallLocked { api -> api.settleUnobservedCallAttempt(attemptId) }
-            }.getOrNull() ?: return@withLock false
-            val terminalStatus = response.status.takeIf {
-                it == "CONNECTED" || it == "NOT_CONNECTED" || it == "UNKNOWN"
-            }
-            if (!response.settled && terminalStatus == null) return@withLock false
-            val pending = dao.pendingCall(attemptId) ?: return@withLock true
-            if (pending.state == "RESULT_SYNCED") {
-                val recordingSettled = !pending.recordingRequested || finishRecordingLocked(pending.attemptId)
-                if (recordingSettled) dao.deletePendingCall(pending.attemptId)
-                return@withLock true
-            }
-            val assignment = dao.assignment(pending.assignmentId)
-            val observedAt = System.currentTimeMillis()
-            dao.upsertHistory(
-                CallHistoryEntity(
-                    attemptId = pending.attemptId,
-                    assignmentId = pending.assignmentId,
-                    customerName = assignment?.name ?: "客户",
-                    phoneMasked = assignment?.phoneMasked ?: "***",
-                    status = terminalStatus ?: "UNKNOWN",
-                    startedAt = pending.initiatedAt,
-                    durationSeconds = if (terminalStatus == "NOT_CONNECTED") 0 else null,
-                    syncedAt = observedAt,
-                ),
-            )
-            callMetricsRecorder.record(
-                pending.attemptId,
-                AppMode.ONLINE,
-                terminalStatus ?: "UNKNOWN",
-                if (terminalStatus == "NOT_CONNECTED") 0 else null,
-                pending.initiatedAt,
-            )
-            dao.markCallResultSynced(pending.attemptId)
-            val recordingSettled = !pending.recordingRequested || finishRecordingLocked(pending.attemptId)
-            if (recordingSettled) dao.deletePendingCall(pending.attemptId)
-            true
+        val completed = pendingCallMutex.withLock {
+            settleUnobservedCallAttemptLocked(attemptId)
         }
         if (completed) {
-            runCatching { sync() }
+            try {
+                sync()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Throwable) {
+                // Follow-up sync will retry on next foreground refresh.
+            }
         }
         completed
+    }
+
+    private suspend fun settleUnobservedCallAttemptLocked(attemptId: String): Boolean {
+        if (session.accessToken == null) return false
+        val generation = sessionGeneration.get()
+        val response = try {
+            serverCall { api -> api.settleUnobservedCallAttempt(attemptId) }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Throwable) {
+            return false
+        }
+        if (sessionGeneration.get() != generation || session.accessToken == null) return false
+        val terminalStatus = response.status.takeIf {
+            it == "CONNECTED" || it == "NOT_CONNECTED" || it == "UNKNOWN"
+        }
+        if (!response.settled && terminalStatus == null) return false
+        val pending = dao.pendingCall(attemptId) ?: return true
+        if (pending.state == "RESULT_SYNCED") {
+            val recordingSettled = !pending.recordingRequested || finishRecordingLocked(pending.attemptId)
+            if (recordingSettled) dao.deletePendingCall(pending.attemptId)
+            return true
+        }
+        val assignment = dao.assignment(pending.assignmentId)
+        val observedAt = System.currentTimeMillis()
+        dao.upsertHistory(
+            CallHistoryEntity(
+                attemptId = pending.attemptId,
+                assignmentId = pending.assignmentId,
+                customerName = assignment?.name ?: "客户",
+                phoneMasked = assignment?.phoneMasked ?: "***",
+                status = terminalStatus ?: "UNKNOWN",
+                startedAt = pending.initiatedAt,
+                durationSeconds = if (terminalStatus == "NOT_CONNECTED") 0 else null,
+                syncedAt = observedAt,
+            ),
+        )
+        callMetricsRecorder.record(
+            pending.attemptId,
+            AppMode.ONLINE,
+            terminalStatus ?: "UNKNOWN",
+            if (terminalStatus == "NOT_CONNECTED") 0 else null,
+            pending.initiatedAt,
+        )
+        dao.markCallResultSynced(pending.attemptId)
+        val recordingSettled = !pending.recordingRequested || finishRecordingLocked(pending.attemptId)
+        if (recordingSettled) dao.deletePendingCall(pending.attemptId)
+        return true
     }
 
     suspend fun forceRecoverPendingCalls(): PendingCallRecoveryResult = withContext(Dispatchers.IO) {
         val initialCount = dao.pendingCalls().size
         reconcilePending()
 
-        dao.pendingCalls()
-            .filter { it.state == "COLLECTING" }
-            .forEach { pending -> settleUnobservedCallAttempt(pending.attemptId) }
+        val abandonedRecordingCount = pendingCallMutex.withLock {
+            dao.pendingCalls()
+                .filter { it.state == "COLLECTING" }
+                .forEach { pending -> settleUnobservedCallAttemptLocked(pending.attemptId) }
 
-        val recordingPending = dao.pendingCalls().filter { it.state == "RESULT_SYNCED" }
-        if (recordingPending.isNotEmpty()) {
-            discardRecording()
-            recordingPending.forEach { pending ->
-                pending.recordingPath?.let { path -> runCatching { java.io.File(path).delete() } }
-                if (pending.recordingRequested) {
-                    try {
-                        markRecordingUnsupported(pending.attemptId, "USER_FORCED_RECOVERY")
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (_: Throwable) {
-                        // The result is already settled. Local recovery must not stay blocked by recording upload.
+            val recordingPending = dao.pendingCalls().filter { it.state == "RESULT_SYNCED" }
+            if (recordingPending.isNotEmpty()) {
+                discardRecording()
+                recordingPending.forEach { pending ->
+                    pending.recordingPath?.let { path -> runCatching { java.io.File(path).delete() } }
+                    if (pending.recordingRequested) {
+                        try {
+                            markRecordingUnsupported(pending.attemptId, "USER_FORCED_RECOVERY")
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Throwable) {
+                            // The result is already settled. Local recovery must not stay blocked by recording upload.
+                        }
                     }
+                    dao.deletePendingCall(pending.attemptId)
                 }
-                dao.deletePendingCall(pending.attemptId)
             }
+            cleanupOrphanRecordings()
+            recordingPending.count { it.recordingRequested }
         }
 
         try {
@@ -437,7 +486,7 @@ class CallCenterRepository(
         val remainingCount = dao.pendingCalls().count { it.state == "COLLECTING" || it.state == "RESULT_SYNCED" }
         PendingCallRecoveryResult(
             recoveredCount = (initialCount - remainingCount).coerceAtLeast(0),
-            abandonedRecordingCount = recordingPending.count { it.recordingRequested },
+            abandonedRecordingCount = abandonedRecordingCount,
             remainingCount = remainingCount,
         )
     }
@@ -485,20 +534,16 @@ class CallCenterRepository(
         val pending = dao.pendingCall(attemptId)
         val path = pending?.recordingPath?.let { java.io.File(it) }
         if (path == null || !path.exists()) {
-            return try {
-                serverCallLocked { api ->
-                    api.markRecordingUnsupported(attemptId, mapOf("reason" to "RECORDER_STOP_EMPTY"))
-                }
-                dao.markRecordingSettled(attemptId)
-                true
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Throwable) {
-                false
-            }
+            return markRecordingUnsupported(attemptId, "RECORDER_STOP_EMPTY")
+        }
+        if (path.length() > MAX_RECORDING_UPLOAD_BYTES) {
+            path.delete()
+            markRecordingUnsupported(attemptId, "RECORDING_TOO_LARGE")
+            dao.markRecordingSettled(attemptId)
+            return true
         }
         return try {
-            serverCallLocked { api ->
+            serverCall { api ->
                 val body = path.asRequestBody("audio/mp4".toMediaType())
                 api.uploadRecording(attemptId, MultipartBody.Part.createFormData("file", path.name, body))
             }
@@ -507,18 +552,36 @@ class CallCenterRepository(
             true
         } catch (cancelled: CancellationException) {
             throw cancelled
+        } catch (failure: ApiRequestException) {
+            if (isPermanentRecordingRejection(failure.statusCode)) {
+                path.delete()
+                markRecordingUnsupported(attemptId, "UPLOAD_REJECTED_HTTP_${failure.statusCode}")
+                dao.markRecordingSettled(attemptId)
+                true
+            } else {
+                false
+            }
         } catch (_: Throwable) {
             // Keep the private file and retry it on the next CallLog reconciliation pass.
             false
         }
     }
 
+    private suspend fun cleanupOrphanRecordings() {
+        val retainedPaths = dao.pendingCalls()
+            .mapNotNull { it.recordingPath }
+            .toSet()
+        callRecorder.cleanupOrphans(retainedPaths)
+    }
+
     suspend fun reconcilePending(): Int = withContext(Dispatchers.IO) {
-        val synced = serverConfigurationMutex.withLock {
+        val synced = pendingCallMutex.withLock {
             if (session.accessToken == null) return@withLock 0
+            val generation = sessionGeneration.get()
             val canReadCallLog = callLogReader.hasPermission()
             var completed = 0
             dao.pendingCalls().forEach { pending ->
+                if (sessionGeneration.get() != generation || session.accessToken == null) return@forEach
                 dao.markPendingTried(pending.attemptId, System.currentTimeMillis())
                 if (pending.state == "RESULT_SYNCED") {
                     val recordingSettled = !pending.recordingRequested || finishRecordingLocked(pending.attemptId)
@@ -527,7 +590,12 @@ class CallCenterRepository(
                 }
                 if (!canReadCallLog) return@forEach
                 val phone = runCatching { session.decryptPhone(pending.encryptedPhone) }.getOrNull()
-                    ?: return@forEach
+                if (phone == null) {
+                    if (settleUnobservedCallAttemptLocked(pending.attemptId)) {
+                        completed += 1
+                    }
+                    return@forEach
+                }
                 val matched = callLogReader.findOutgoing(phone, pending.callLogBaselineId, pending.initiatedAt)
                 if (matched == null) {
                     if (CallObservationPolicy.isCollectionExpired(System.currentTimeMillis(), pending.deadlineAt)) {
@@ -558,7 +626,7 @@ class CallCenterRepository(
                     return@forEach
                 }
                 val eventId = "${pending.attemptId}:${matched.id}"
-                serverCallLocked { api ->
+                serverCall { api ->
                     api.uploadCallResults(
                         CallObservationBatch(
                             listOf(
@@ -574,6 +642,7 @@ class CallCenterRepository(
                             ),
                         ),
                     )
+                    if (sessionGeneration.get() != generation) return@serverCall
                     if (matched.durationSeconds == 0) {
                         dao.moveAssignmentToQueueEnd(pending.assignmentId, matched.startedAt)
                     }
@@ -599,10 +668,12 @@ class CallCenterRepository(
                     )
                     dao.markCallResultSynced(pending.attemptId)
                 }
+                if (sessionGeneration.get() != generation) return@forEach
                 val recordingSettled = !pending.recordingRequested || finishRecordingLocked(pending.attemptId)
                 if (recordingSettled) dao.deletePendingCall(pending.attemptId)
                 completed += 1
             }
+            cleanupOrphanRecordings()
             completed
         }
         if (synced > 0) {
@@ -630,14 +701,19 @@ class CallCenterRepository(
         ) }
     }
 
-    private suspend fun validateConfiguredServerLocked(): String {
+    private suspend fun validateConfiguredServerLocked(force: Boolean): String {
         val serverUrl = session.configuredServerUrl ?: throw ServerConfigurationRequiredException()
         val previousState = _serverConnection.value
-        _serverConnection.value = ServerConnectionState(
-            status = ServerConnectionStatus.VERIFYING,
-            configuredUrl = serverUrl,
-            suggestedUrl = serverUrl,
-        )
+        if (!force && previousState.status == ServerConnectionStatus.READY && previousState.configuredUrl == serverUrl) {
+            return serverUrl
+        }
+        if (previousState.status != ServerConnectionStatus.READY) {
+            _serverConnection.value = ServerConnectionState(
+                status = ServerConnectionStatus.VERIFYING,
+                configuredUrl = serverUrl,
+                suggestedUrl = serverUrl,
+            )
+        }
         return try {
             val normalized = apiFactory.verifyServer(serverUrl)
             session.saveServerConfiguration(normalized)
@@ -651,24 +727,28 @@ class CallCenterRepository(
             _serverConnection.value = previousState
             throw cancelled
         } catch (error: Throwable) {
-            invalidateServerConfiguration(serverUrl, error)
+            if (isTransientServerValidationFailure(error)) {
+                _serverConnection.value = previousState
+            } else {
+                invalidateServerConfiguration(serverUrl, error)
+            }
             throw error.asServerVerificationException()
         }
     }
 
-    private suspend fun <T> serverCall(block: suspend (CallCenterApi) -> T): T {
-        return serverConfigurationMutex.withLock { serverCallLocked(block) }
+    private suspend fun resolveServerSession(): Triple<String, String?, Long> {
+        val currentUrl = session.configuredServerUrl
+        if (_serverConnection.value.status == ServerConnectionStatus.READY && currentUrl != null) {
+            return Triple(currentUrl, session.accessToken, sessionGeneration.get())
+        }
+        val validatedUrl = serverConfigurationMutex.withLock {
+            validateConfiguredServerLocked(force = false)
+        }
+        return Triple(validatedUrl, session.accessToken, sessionGeneration.get())
     }
 
-    private suspend fun <T> serverCallLocked(block: suspend (CallCenterApi) -> T): T {
-        if (
-            _serverConnection.value.status != ServerConnectionStatus.READY ||
-            session.configuredServerUrl == null
-        ) {
-            validateConfiguredServerLocked()
-        }
-        val serverUrl = session.configuredServerUrl ?: throw ServerConfigurationRequiredException()
-        val accessToken = session.accessToken
+    private suspend fun <T> serverCall(block: suspend (CallCenterApi) -> T): T {
+        val (serverUrl, accessToken, generation) = resolveServerSession()
         return try {
             block(apiFactory.api(serverUrl, accessToken))
         } catch (cancelled: CancellationException) {
@@ -679,7 +759,7 @@ class CallCenterRepository(
                     throw ServerVerificationException("服务器暂时不可达，请检查网络后重试", error)
                 }
                 error is HttpException -> {
-                    if (error.code() == 401) {
+                    if (error.code() == 401 && sessionGeneration.get() == generation) {
                         session.clearAuthentication()
                         apiFactory.invalidateCache()
                     }
@@ -718,9 +798,19 @@ class CallCenterRepository(
             "DENIED"
         }
 
-    private companion object {
+    internal companion object {
         const val DEFAULT_MAX_CALL_ATTEMPTS = 2
         const val MAX_CALL_ATTEMPTS = 10
+        const val MAX_RECORDING_UPLOAD_BYTES = 25L * 1024L * 1024L
+
+        fun isTransientServerValidationFailure(error: Throwable): Boolean = when {
+            error is IOException -> true
+            error is HttpException && error.code() in 500..599 -> true
+            else -> false
+        }
+
+        fun isPermanentRecordingRejection(statusCode: Int): Boolean =
+            statusCode in 400..499 && statusCode != 401 && statusCode != 408 && statusCode != 429
     }
 }
 

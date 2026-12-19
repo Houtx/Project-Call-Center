@@ -8,6 +8,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -26,21 +27,39 @@ class CallRecordingService : Service() {
         val recorder = (application as CallCenterApplication).container.callRecorder
         when (intent?.action) {
             ACTION_START -> {
-                val attemptId = intent.getStringExtra(EXTRA_ATTEMPT_ID) ?: return START_NOT_STICKY
+                val hasAttemptId = !intent.getStringExtra(EXTRA_ATTEMPT_ID).isNullOrBlank()
                 createChannel()
                 val notification = NotificationCompat.Builder(this, CHANNEL_ID)
-                    .setSmallIcon(R.drawable.ic_launcher)
+                    .setSmallIcon(R.drawable.ic_stat_call_recording)
                     .setContentTitle(getString(R.string.recording_notification_title))
                     .setOngoing(true)
                     .setSilent(true)
                     .build()
-                ServiceCompat.startForeground(
-                    this,
-                    NOTIFICATION_ID,
-                    notification,
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0,
-                )
-                if (!recorder.isActive) {
+                val promoted = try {
+                    ServiceCompat.startForeground(
+                        this,
+                        NOTIFICATION_ID,
+                        notification,
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                        } else {
+                            0
+                        },
+                    )
+                    true
+                } catch (failure: SecurityException) {
+                    Log.w(LOG_TAG, "Unable to promote recording service to foreground: ${failure.javaClass.simpleName}")
+                    false
+                } catch (failure: IllegalStateException) {
+                    Log.w(LOG_TAG, "Foreground recording service start rejected: ${failure.javaClass.simpleName}")
+                    false
+                }
+                if (!promoted) {
+                    recorder.discard()
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                if (!hasAttemptId || !recorder.isActive) {
                     ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
                     stopSelf()
                 }
@@ -61,6 +80,7 @@ class CallRecordingService : Service() {
     }
 
     companion object {
+        private const val LOG_TAG = "CallRecordingService"
         private const val CHANNEL_ID = "call_recording"
         private const val NOTIFICATION_ID = 2001
         private const val ACTION_START = "com.company.callcenter.recording.START"

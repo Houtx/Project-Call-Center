@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.lazy.LazyColumn
@@ -42,12 +43,12 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DatePicker
 import androidx.compose.material3.DatePickerDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -72,6 +73,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -153,7 +155,9 @@ private fun OfflinePasswordSetupScreen(
             label = { Text("离线密码") },
             supportingText = { Text("至少 6 位；忘记后只能清空 APP 数据") },
             visualTransformation = PasswordVisualTransformation(),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Next),
             singleLine = true,
+            enabled = !loading,
             modifier = Modifier.fillMaxWidth(),
         )
         OutlinedTextField(
@@ -161,7 +165,9 @@ private fun OfflinePasswordSetupScreen(
             onValueChange = { confirmation = it },
             label = { Text("再次输入密码") },
             visualTransformation = PasswordVisualTransformation(),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
             singleLine = true,
+            enabled = !loading,
             modifier = Modifier.fillMaxWidth(),
         )
         error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
@@ -170,7 +176,7 @@ private fun OfflinePasswordSetupScreen(
             enabled = password.length >= 6 && confirmation.isNotEmpty() && !loading,
             modifier = Modifier.fillMaxWidth(),
         ) {
-            if (loading) CircularProgressIndicator(strokeWidth = 2.dp) else Text("创建密码并进入")
+            Text("创建密码并进入")
         }
         TextButton(onClick = onUseOnline, enabled = !loading, modifier = Modifier.align(Alignment.End)) {
             Text("改用在线模式")
@@ -196,8 +202,12 @@ private fun OfflineUnlockScreen(
             onValueChange = { password = it },
             label = { Text("离线密码") },
             visualTransformation = PasswordVisualTransformation(),
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
+            keyboardActions = KeyboardActions(onDone = {
+                if (password.isNotEmpty() && retryAfterSeconds == 0L && !loading) onUnlock(password)
+            }),
             singleLine = true,
+            enabled = !loading,
             modifier = Modifier.fillMaxWidth(),
         )
         error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
@@ -206,7 +216,7 @@ private fun OfflineUnlockScreen(
             enabled = password.isNotEmpty() && retryAfterSeconds == 0L && !loading,
             modifier = Modifier.fillMaxWidth(),
         ) {
-            if (loading) CircularProgressIndicator(strokeWidth = 2.dp) else Text("解锁")
+            Text("解锁")
         }
         TextButton(onClick = onUseOnline, enabled = !loading, modifier = Modifier.align(Alignment.End)) {
             Text("改用在线模式")
@@ -220,7 +230,10 @@ private fun AccessScreenContainer(
     subtitle: String,
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+    Box(
+        Modifier.fillMaxSize().safeDrawingPadding().padding(24.dp),
+        contentAlignment = Alignment.Center,
+    ) {
         Column(
             Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(16.dp),
@@ -248,7 +261,7 @@ private fun OfflineMainScreen(
     onCheckForUpdate: () -> Unit,
     onUseOnline: () -> Unit,
 ) {
-    var tab by remember { mutableIntStateOf(0) }
+    var tab by rememberSaveable { mutableIntStateOf(0) }
     var showRecoveryConfirmation by remember { mutableStateOf(false) }
     val snackbars = remember { SnackbarHostState() }
     var showPasswordDialog by remember { mutableStateOf(false) }
@@ -315,10 +328,16 @@ private fun OfflineMainScreen(
     }
     if (showPasswordDialog) {
         ChangePasswordDialog(
+            loading = state.loading,
             onDismiss = { showPasswordDialog = false },
-            onConfirm = { current, next, confirmation ->
-                viewModel.changePassword(current, next, confirmation)
-                showPasswordDialog = false
+            onConfirm = { current, next, confirmation, onError ->
+                viewModel.changePassword(
+                    currentPassword = current,
+                    newPassword = next,
+                    confirmation = confirmation,
+                    onError = onError,
+                    onSuccess = { showPasswordDialog = false },
+                )
             },
         )
     }
@@ -577,15 +596,19 @@ private fun OfflineTaskList(
                         OfflineMissedDatePreset.THIS_WEEK to "本周",
                         OfflineMissedDatePreset.CUSTOM to "自定义",
                     ).forEach { (preset, label) ->
-                        OutlinedButton(
-                            onClick = {
-                                if (preset == OfflineMissedDatePreset.CUSTOM) {
-                                    openCustomDateRange(OfflineTaskFilter.NOT_CONNECTED)
-                                }
-                                else viewModel.setMissedDatePreset(preset)
-                            },
-                            modifier = Modifier.weight(1f),
-                        ) { Text(label) }
+                        val selected = state.missedDateFilter.preset == preset
+                        val onClick = {
+                            if (preset == OfflineMissedDatePreset.CUSTOM) {
+                                openCustomDateRange(OfflineTaskFilter.NOT_CONNECTED)
+                            } else {
+                                viewModel.setMissedDatePreset(preset)
+                            }
+                        }
+                        if (selected) {
+                            FilledTonalButton(onClick = onClick, modifier = Modifier.weight(1f)) { Text(label) }
+                        } else {
+                            OutlinedButton(onClick = onClick, modifier = Modifier.weight(1f)) { Text(label) }
+                        }
                     }
                 }
                 if (state.missedDateFilter.preset != OfflineMissedDatePreset.ALL) {
@@ -725,7 +748,12 @@ private fun AllTaskFilters(
                     OfflineMissedDatePreset.THIS_WEEK to "本周导入",
                     OfflineMissedDatePreset.CUSTOM to "自定义",
                 ).forEach { (preset, label) ->
-                    OutlinedButton(onClick = { onDatePresetChange(preset) }) { Text(label) }
+                    val selected = state.allTaskFilter.createdDateFilter.preset == preset
+                    if (selected) {
+                        FilledTonalButton(onClick = { onDatePresetChange(preset) }) { Text(label) }
+                    } else {
+                        OutlinedButton(onClick = { onDatePresetChange(preset) }) { Text(label) }
+                    }
                 }
             }
             if (state.allTaskFilter.createdDateFilter.preset != OfflineMissedDatePreset.ALL) {
@@ -942,45 +970,76 @@ private fun OfflineAccountScreen(
 
 @Composable
 private fun ChangePasswordDialog(
+    loading: Boolean,
     onDismiss: () -> Unit,
-    onConfirm: (String, String, String) -> Unit,
+    onConfirm: (String, String, String, (String) -> Unit) -> Unit,
 ) {
     var current by remember { mutableStateOf("") }
     var next by remember { mutableStateOf("") }
     var confirmation by remember { mutableStateOf("") }
+    var submitError by remember { mutableStateOf<String?>(null) }
+    val mismatch = confirmation.isNotEmpty() && next != confirmation
     AlertDialog(
         onDismissRequest = onDismiss,
         confirmButton = {
             Button(
-                onClick = { onConfirm(current, next, confirmation) },
-                enabled = current.isNotBlank() && next.length >= 6 && confirmation.isNotBlank(),
+                onClick = {
+                    submitError = null
+                    onConfirm(current, next, confirmation) { message -> submitError = message }
+                },
+                enabled = !loading && current.isNotBlank() && next.length >= 6 &&
+                    confirmation.isNotBlank() && !mismatch,
             ) { Text("保存") }
         },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+        dismissButton = { TextButton(onClick = onDismiss, enabled = !loading) { Text("取消") } },
         title = { Text("修改离线密码") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 OutlinedTextField(
                     value = current,
-                    onValueChange = { current = it },
+                    onValueChange = {
+                        current = it
+                        submitError = null
+                    },
                     label = { Text("当前密码") },
                     visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Next),
                     singleLine = true,
+                    enabled = !loading,
                 )
                 OutlinedTextField(
                     value = next,
-                    onValueChange = { next = it },
+                    onValueChange = {
+                        next = it
+                        submitError = null
+                    },
                     label = { Text("新密码") },
                     visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Next),
                     singleLine = true,
+                    enabled = !loading,
                 )
                 OutlinedTextField(
                     value = confirmation,
-                    onValueChange = { confirmation = it },
+                    onValueChange = {
+                        confirmation = it
+                        submitError = null
+                    },
                     label = { Text("再次输入新密码") },
+                    isError = mismatch,
+                    supportingText = if (mismatch) {
+                        { Text("两次输入的新密码不一致") }
+                    } else {
+                        null
+                    },
                     visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
                     singleLine = true,
+                    enabled = !loading,
                 )
+                submitError?.let { message ->
+                    Text(message, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                }
             }
         },
     )

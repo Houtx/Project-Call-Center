@@ -18,6 +18,7 @@ class CallRecorder(context: Context) {
     val isActive: Boolean
         get() = current != null
 
+    @Suppress("DEPRECATION")
     @Synchronized
     fun start(attemptId: String): RecordingFile {
         check(current == null) { "已有录音正在采集" }
@@ -67,5 +68,16 @@ class CallRecorder(context: Context) {
     @Synchronized
     fun discard() {
         stop()?.file?.delete()
+    }
+
+    @Synchronized
+    fun cleanupOrphans(retainedPaths: Set<String>) {
+        val activePath = current?.file?.absolutePath
+        directory.listFiles().orEmpty().forEach { candidate ->
+            val path = candidate.absolutePath
+            if (path != activePath && path !in retainedPaths) {
+                candidate.delete()
+            }
+        }
     }
 }

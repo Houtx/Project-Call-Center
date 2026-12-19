@@ -8,7 +8,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.io.InputStream
 import java.net.URI
 import java.time.Instant
 import java.util.concurrent.TimeUnit
@@ -109,7 +111,11 @@ internal class AppAnnouncementManager(
                 client.newCall(request).execute().use { response ->
                     if (response.code == 204) return@withContext null
                     if (!response.isSuccessful) throw IOException("公告接口返回 HTTP ${response.code}")
-                    val body = response.body?.string() ?: throw IOException("公告内容为空")
+                    val responseBody = response.body ?: throw IOException("公告内容为空")
+                    if (responseBody.contentLength() > MAX_ANNOUNCEMENT_BYTES) {
+                        throw IOException("公告内容过大")
+                    }
+                    val body = responseBody.byteStream().use(AppAnnouncementManager::readLimitedUtf8)
                     val announcement = AppAnnouncementParser.parse(body)
                     val storedId = preferences.getLong(LAST_READ_ID_KEY, 0L)
                     val storedRevision = preferences.getLong(LAST_READ_REVISION_KEY, 1L)
@@ -127,17 +133,36 @@ internal class AppAnnouncementManager(
             .putLong(LAST_READ_REVISION_KEY, announcement.revision)
             .commit()
 
-    private companion object {
+    internal companion object {
         const val PREFERENCES_NAME = "app_announcements"
         const val LAST_READ_ID_KEY = "last_read_announcement_id"
         const val LAST_READ_REVISION_KEY = "last_read_announcement_revision"
+        const val MAX_ANNOUNCEMENT_BYTES = 64 * 1024
 
-        fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
+        fun readLimitedUtf8(input: InputStream, maxBytes: Int = MAX_ANNOUNCEMENT_BYTES): String {
+            val output = ByteArrayOutputStream()
+            val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+            var total = 0
+            while (true) {
+                val read = input.read(buffer)
+                if (read == -1) break
+                total += read
+                if (total > maxBytes) {
+                    throw IOException("公告内容过大")
+                }
+                output.write(buffer, 0, read)
+            }
+            return output.toString(Charsets.UTF_8.name())
+        }
+
+        fun createClient(baseClient: OkHttpClient = OkHttpClient()): OkHttpClient = baseClient.newBuilder()
             .cache(null)
             .retryOnConnectionFailure(false)
             .callTimeout(8, TimeUnit.SECONDS)
             .followRedirects(true)
             .followSslRedirects(false)
             .build()
+
+        fun defaultClient(): OkHttpClient = createClient()
     }
 }

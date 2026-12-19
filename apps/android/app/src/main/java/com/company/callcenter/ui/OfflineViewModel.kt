@@ -34,6 +34,7 @@ import com.company.callcenter.telephony.SimCallManager
 import com.company.callcenter.telephony.SimDialMode
 import com.company.callcenter.telephony.SimDialState
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
@@ -41,14 +42,19 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.time.LocalDate
 import kotlin.coroutines.coroutineContext
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -145,7 +151,9 @@ class OfflineViewModel(
     private val missedDateFilter = MutableStateFlow(OfflineMissedDateFilter())
     private val allTaskFilter = MutableStateFlow(OfflineAllTaskFilter())
     private val statisticsRange = MutableStateFlow(CallStatisticsRange.TODAY)
-    private val statistics = statisticsRange.flatMapLatest(repository::statistics)
+    private val statisticsDate = MutableStateFlow(LocalDate.now())
+    private val statistics = combine(statisticsRange, statisticsDate) { range, _ -> range }
+        .flatMapLatest { range -> repository.statistics(range) }
     private val dialChannel = Channel<DialAuthorization>(capacity = Channel.BUFFERED)
     val dialEvents = dialChannel.receiveAsFlow()
     private var unlockCountdownJob: Job? = null
@@ -159,7 +167,7 @@ class OfflineViewModel(
         unavailableReason = ::autoDialUnavailableReason,
         dialNext = ::authorizeNextAutomaticCall,
         onFailure = { failure ->
-            transient.value = transient.value.copy(error = failure.message ?: "自动拨号失败，请稍后重试")
+            transient.update { it.copy(error = failure.message ?: "自动拨号失败，请稍后重试") }
         },
     )
 
@@ -178,7 +186,8 @@ class OfflineViewModel(
     private val taskData = taskSelection.flatMapLatest { selection ->
         repository.taskPage(selection.filter, selection.dateFilter, selection.allFilter)
             .map { page -> TaskData(selection, page) }
-    }
+    }.flowOn(Dispatchers.Default)
+        .shareIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), replay = 1)
 
     private data class OfflineData(
         val tasks: TaskData,
@@ -243,7 +252,7 @@ class OfflineViewModel(
     init {
         viewModelScope.launch {
             simCallManager.state.collect { simDial ->
-                transient.value = transient.value.copy(simDial = simDial)
+                transient.update { it.copy(simDial = simDial) }
                 autoDialController.onDataChanged()
             }
         }
@@ -262,9 +271,15 @@ class OfflineViewModel(
             }
         }
         viewModelScope.launch {
-            repository.hasPendingCall.distinctUntilChanged().collect { pending ->
+            repository.hasPendingCall.distinctUntilChanged().collectLatest { pending ->
                 while (pending && coroutineContext.isActive) {
-                    runCatching { repository.reconcilePending() }
+                    try {
+                        repository.reconcilePending()
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Throwable) {
+                        // WorkManager and the next foreground pass will retry.
+                    }
                     delay(PENDING_RECONCILE_INTERVAL_MS)
                 }
             }
@@ -282,9 +297,9 @@ class OfflineViewModel(
         launchBusy(message = "正在解锁离线数据…") {
             val result = repository.unlock(password)
             if (!result.unlocked) {
-                transient.value = transient.value.copy(
-                    unlockRetryAfterSeconds = result.retryAfterSeconds,
-                )
+                transient.update {
+                    it.copy(unlockRetryAfterSeconds = result.retryAfterSeconds)
+                }
                 if (result.retryAfterSeconds > 0) startUnlockCountdown(result.retryAfterSeconds)
                 error(
                     if (result.retryAfterSeconds > 0) {
@@ -295,7 +310,7 @@ class OfflineViewModel(
                 )
             }
             unlockCountdownJob?.cancel()
-            transient.value = transient.value.copy(unlockRetryAfterSeconds = 0)
+            transient.update { it.copy(unlockRetryAfterSeconds = 0) }
             refreshData()
         }
     }
@@ -305,18 +320,37 @@ class OfflineViewModel(
         unlockCountdownJob?.cancel()
         closeImportSession()
         repository.lock()
-        transient.value = transient.value.copy(
-            revealedPhone = null,
-            importState = OfflineImportUiState.Idle,
-            unlockRetryAfterSeconds = 0,
-        )
+        transient.update {
+            it.copy(
+                revealedPhone = null,
+                importState = OfflineImportUiState.Idle,
+                unlockRetryAfterSeconds = 0,
+            )
+        }
     }
 
-    fun changePassword(currentPassword: String, newPassword: String, confirmation: String) {
+    fun changePassword(
+        currentPassword: String,
+        newPassword: String,
+        confirmation: String,
+        onError: ((String) -> Unit)? = null,
+        onSuccess: () -> Unit = {},
+    ) {
         launchBusy(message = "正在修改离线密码…") {
-            require(newPassword == confirmation) { "两次输入的新密码不一致" }
-            check(repository.changePassword(currentPassword, newPassword)) { "当前密码不正确" }
-            transient.value = transient.value.copy(message = "离线密码已修改")
+            try {
+                require(newPassword == confirmation) { "两次输入的新密码不一致" }
+                check(repository.changePassword(currentPassword, newPassword)) { "当前密码不正确" }
+                transient.update { it.copy(message = "离线密码已修改") }
+                onSuccess()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Throwable) {
+                if (onError != null) {
+                    onError(failure.message ?: "修改密码失败，请重试")
+                } else {
+                    throw failure
+                }
+            }
         }
     }
 
@@ -329,38 +363,40 @@ class OfflineViewModel(
     fun openSpreadsheet(uri: Uri) {
         launchBusy(message = "正在读取文件并生成预览…") {
             closeImportSession()
-            transient.value = transient.value.copy(importState = OfflineImportUiState.Loading)
+            transient.update { it.copy(importState = OfflineImportUiState.Loading) }
             val session = try {
                 importService.openDocument(uri)
             } catch (failure: Throwable) {
-                transient.value = transient.value.copy(importState = OfflineImportUiState.Idle)
+                transient.update { it.copy(importState = OfflineImportUiState.Idle) }
                 throw failure
             }
             if (!repository.unlocked.value) {
                 importService.close(session)
-                transient.value = transient.value.copy(importState = OfflineImportUiState.Idle)
+                transient.update { it.copy(importState = OfflineImportUiState.Idle) }
                 return@launchBusy
             }
             val sheet = session.preview.sheets.firstOrNull { it.columns.isNotEmpty() }
                 ?: run {
                     importService.close(session)
-                    transient.value = transient.value.copy(importState = OfflineImportUiState.Idle)
+                    transient.update { it.copy(importState = OfflineImportUiState.Idle) }
                     error("所选文件没有可导入的列")
                 }
             val suggestedPhone = sheet.columns.maxWithOrNull(
                 compareBy<com.company.callcenter.offline.importing.SpreadsheetColumnPreview> { it.validPhoneCount }
                     .thenBy { it.validRate },
             ) ?: error("所选工作表没有可导入的列")
-            transient.value = transient.value.copy(
-                importState = OfflineImportUiState.Spreadsheet(
-                    session = session,
-                    selectedSheetId = sheet.id,
-                    phoneColumnIndex = suggestedPhone.index,
-                    skipHeader = suggestedPhone.suggestsHeader,
-                    endRowText = sheet.lastRowNumber.toString(),
-                    previewRows = suggestedPhone.previewRows,
-                ),
-            )
+            transient.update {
+                it.copy(
+                    importState = OfflineImportUiState.Spreadsheet(
+                        session = session,
+                        selectedSheetId = sheet.id,
+                        phoneColumnIndex = suggestedPhone.index,
+                        skipHeader = suggestedPhone.suggestsHeader,
+                        endRowText = sheet.lastRowNumber.toString(),
+                        previewRows = suggestedPhone.previewRows,
+                    ),
+                )
+            }
         }
     }
 
@@ -429,9 +465,13 @@ class OfflineViewModel(
 
     fun confirmSpreadsheetImport() {
         val current = transient.value.importState as? OfflineImportUiState.Spreadsheet ?: return
+        val rowRange = current.selectedRange()
+        if (rowRange == null) {
+            transient.update { it.copy(error = importRangeError(current)) }
+            return
+        }
         launchBusy(message = "正在导入号码…", initialProgress = 0f) {
             try {
-                val rowRange = current.selectedRange() ?: error(importRangeError(current))
                 val draft = importService.readSpreadsheet(
                     session = current.session,
                     sheetId = current.selectedSheetId,
@@ -466,9 +506,9 @@ class OfflineViewModel(
                         )
                     },
                 )
-                transient.value = transient.value.copy(importState = OfflineImportUiState.Completed(result))
+                transient.update { it.copy(importState = OfflineImportUiState.Completed(result)) }
             } catch (failure: Throwable) {
-                transient.value = transient.value.copy(importState = OfflineImportUiState.Idle)
+                transient.update { it.copy(importState = OfflineImportUiState.Idle) }
                 throw failure
             } finally {
                 importService.close(current.session)
@@ -479,9 +519,10 @@ class OfflineViewModel(
     fun previewPaste(value: String) {
         launchBusy(message = "正在检查粘贴内容…") {
             closeImportSession()
-            transient.value = transient.value.copy(
-                importState = OfflineImportUiState.PastePreview(value, importService.parsePaste(value)),
-            )
+            val parsed = importService.parsePaste(value)
+            transient.update {
+                it.copy(importState = OfflineImportUiState.PastePreview(value, parsed))
+            }
         }
     }
 
@@ -505,15 +546,15 @@ class OfflineViewModel(
                     )
                 },
             )
-            transient.value = transient.value.copy(
-                importState = OfflineImportUiState.Completed(imported),
-            )
+            transient.update {
+                it.copy(importState = OfflineImportUiState.Completed(imported))
+            }
         }
     }
 
     fun resetImport() {
         closeImportSession()
-        transient.value = transient.value.copy(importState = OfflineImportUiState.Idle)
+        transient.update { it.copy(importState = OfflineImportUiState.Idle) }
     }
 
     fun refresh() = launchBusy(clearError = false) { refreshData() }
@@ -523,17 +564,20 @@ class OfflineViewModel(
         launchBusy(message = "正在强制恢复拨号…") {
             val result = repository.forceRecoverPendingCalls()
             check(result.remainingCount == 0) { "仍有通话状态未能恢复，请稍后重试" }
-            transient.value = transient.value.copy(
-                message = if (result.recoveredCount == 0) {
-                    "当前没有需要恢复的通话"
-                } else {
-                    "已恢复拨号并处理 ${result.recoveredCount} 条遗留状态"
-                },
-            )
+            transient.update {
+                it.copy(
+                    message = if (result.recoveredCount == 0) {
+                        "当前没有需要恢复的通话"
+                    } else {
+                        "已恢复拨号并处理 ${result.recoveredCount} 条遗留状态"
+                    },
+                )
+            }
         }
     }
 
     fun onReturnedToForeground() {
+        statisticsDate.value = LocalDate.now()
         viewModelScope.launch {
             simCallManager.refresh()
             runCatching { repository.reconcilePending() }
@@ -546,6 +590,7 @@ class OfflineViewModel(
     }
 
     private suspend fun refreshData() {
+        statisticsDate.value = LocalDate.now()
         simCallManager.refresh()
         repository.reconcilePending()
     }
@@ -566,7 +611,7 @@ class OfflineViewModel(
     fun applyAllPhoneQuery(value: String) {
         val digits = value.filter(Char::isDigit)
         if (digits.isNotEmpty() && digits.length !in 1..4 && digits.length != 11) {
-            transient.value = transient.value.copy(error = "号码搜索请输入完整 11 位号码，或前 3 位/后 4 位")
+            transient.update { it.copy(error = "号码搜索请输入完整 11 位号码，或前 3 位/后 4 位") }
             return
         }
         allTaskFilter.value = allTaskFilter.value.copy(phoneQuery = digits)
@@ -604,6 +649,7 @@ class OfflineViewModel(
     }
 
     fun setStatisticsRange(range: CallStatisticsRange) {
+        statisticsDate.value = LocalDate.now()
         statisticsRange.value = range
     }
 
@@ -620,15 +666,17 @@ class OfflineViewModel(
     }
 
     fun revealPhone(contactId: String) = launchBusy(message = "正在读取完整号码…") {
-        transient.value = transient.value.copy(revealedPhone = repository.revealPhone(contactId))
+        val phone = repository.revealPhone(contactId)
+        transient.update { it.copy(revealedPhone = phone) }
     }
 
     fun revealHistoryPhone(attemptId: String) = launchBusy(message = "正在读取完整号码…") {
-        transient.value = transient.value.copy(revealedPhone = repository.revealHistoryPhone(attemptId))
+        val phone = repository.revealHistoryPhone(attemptId)
+        transient.update { it.copy(revealedPhone = phone) }
     }
 
     fun dismissPhone() {
-        transient.value = transient.value.copy(revealedPhone = null)
+        transient.update { it.copy(revealedPhone = null) }
     }
 
     fun call(contactId: String) = launchBusy(message = "正在准备拨号…") {
@@ -657,49 +705,55 @@ class OfflineViewModel(
         autoDialController.onDialLaunchFailed(failure)
         viewModelScope.launch {
             repository.cancelFailedCallAttempt(attemptId)
-            transient.value = transient.value.copy(
-                error = failure.message ?: "无法通过所选 SIM 卡发起外呼，本次尝试已撤销",
-            )
+            transient.update {
+                it.copy(error = failure.message ?: "无法通过所选 SIM 卡发起外呼，本次尝试已撤销")
+            }
         }
     }
 
     fun requestCleanup(days: Int) {
         launchBusy(message = "正在统计可清理数据…") {
-            transient.value = transient.value.copy(
-                cleanupConfirmation = OfflineCleanupConfirmation(days, repository.countCompletedBefore(days)),
-            )
+            val count = repository.countCompletedBefore(days)
+            transient.update {
+                it.copy(cleanupConfirmation = OfflineCleanupConfirmation(days, count))
+            }
         }
     }
 
     fun cancelCleanup() {
-        transient.value = transient.value.copy(cleanupConfirmation = null)
+        transient.update { it.copy(cleanupConfirmation = null) }
     }
 
     fun confirmCleanup() {
         val confirmation = state.value.cleanupConfirmation ?: return
         launchBusy(message = "正在清理历史数据…") {
             val result: OfflineCleanupResult = repository.deleteCompletedBefore(confirmation.days)
-            transient.value = transient.value.copy(
-                cleanupConfirmation = null,
-                message = "已清除 ${result.deletedContacts} 条已完成数据及关联记录",
-            )
+            transient.update {
+                it.copy(
+                    cleanupConfirmation = null,
+                    message = "已清除 ${result.deletedContacts} 条已完成数据及关联记录",
+                )
+            }
         }
     }
 
     fun requestDeleteImport(batch: OfflineImportBatch) {
         launchBusy(message = "正在核对本次导入…") {
-            transient.value = transient.value.copy(
-                importDeleteConfirmation = OfflineImportDeleteConfirmation(
-                    batchId = batch.id,
-                    displayName = batch.displayName,
-                    contactCount = repository.countContactsForImportBatch(batch.id),
-                ),
-            )
+            val count = repository.countContactsForImportBatch(batch.id)
+            transient.update {
+                it.copy(
+                    importDeleteConfirmation = OfflineImportDeleteConfirmation(
+                        batchId = batch.id,
+                        displayName = batch.displayName,
+                        contactCount = count,
+                    ),
+                )
+            }
         }
     }
 
     fun cancelDeleteImport() {
-        transient.value = transient.value.copy(importDeleteConfirmation = null)
+        transient.update { it.copy(importDeleteConfirmation = null) }
     }
 
     fun confirmDeleteImport() {
@@ -709,19 +763,21 @@ class OfflineViewModel(
             if (allTaskFilter.value.importBatchId == confirmation.batchId) {
                 allTaskFilter.value = allTaskFilter.value.copy(importBatchId = null)
             }
-            transient.value = transient.value.copy(
-                importDeleteConfirmation = null,
-                message = "已删除这次导入的 ${result.deletedContacts} 条现存数据及关联通话记录",
-            )
+            transient.update {
+                it.copy(
+                    importDeleteConfirmation = null,
+                    message = "已删除这次导入的 ${result.deletedContacts} 条现存数据及关联通话记录",
+                )
+            }
         }
     }
 
     fun clearError() {
-        transient.value = transient.value.copy(error = null)
+        transient.update { it.copy(error = null) }
     }
 
     fun clearMessage() {
-        transient.value = transient.value.copy(message = null)
+        transient.update { it.copy(message = null) }
     }
 
     private fun launchBusy(
@@ -732,21 +788,23 @@ class OfflineViewModel(
     ) {
         if (!operationInProgress.compareAndSet(false, true)) return
         viewModelScope.launch {
-            transient.value = transient.value.copy(
-                loading = true,
-                loadingMessage = message,
-                loadingProgress = initialProgress,
-                error = if (clearError) null else transient.value.error,
-            )
+            transient.update {
+                it.copy(
+                    loading = true,
+                    loadingMessage = message,
+                    loadingProgress = initialProgress,
+                    error = if (clearError) null else it.error,
+                )
+            }
             try {
                 block()
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Throwable) {
-                transient.value = transient.value.copy(error = failure.message ?: "操作失败，请稍后重试")
+                transient.update { it.copy(error = failure.message ?: "操作失败，请稍后重试") }
             } finally {
                 operationInProgress.set(false)
-                transient.value = transient.value.copy(loading = false, loadingProgress = null)
+                transient.update { it.copy(loading = false, loadingProgress = null) }
                 autoDialController.onDataChanged()
             }
         }
@@ -754,10 +812,12 @@ class OfflineViewModel(
 
     private fun updateLoading(message: String, progress: Float?) {
         if (!operationInProgress.get()) return
-        transient.value = transient.value.copy(
-            loadingMessage = message,
-            loadingProgress = progress?.coerceIn(0f, 1f),
-        )
+        transient.update {
+            it.copy(
+                loadingMessage = message,
+                loadingProgress = progress?.coerceIn(0f, 1f),
+            )
+        }
     }
 
     private fun autoDialUnavailableReason(): String? {
@@ -813,7 +873,7 @@ class OfflineViewModel(
     ) {
         val error: String? = if (state.selectedRange() == null) importRangeError(state) else null
         val updated = state.copy(rangeError = error, previewLoading = false)
-        transient.value = transient.value.copy(importState = updated)
+        transient.update { it.copy(importState = updated) }
         importPreviewJob?.cancel()
         if (refreshCustomPreview && updated.rangeMode == OfflineImportRangeMode.CUSTOM && error == null) {
             importPreviewJob = viewModelScope.launch {
@@ -821,7 +881,7 @@ class OfflineViewModel(
                 val latest = transient.value.importState as? OfflineImportUiState.Spreadsheet ?: return@launch
                 if (!latest.sameSelection(updated)) return@launch
                 val range = latest.selectedRange() ?: return@launch
-                transient.value = transient.value.copy(importState = latest.copy(previewLoading = true))
+                transient.update { it.copy(importState = latest.copy(previewLoading = true)) }
                 try {
                     val rows = importService.previewSpreadsheetRange(
                         session = latest.session,
@@ -832,21 +892,25 @@ class OfflineViewModel(
                     )
                     val current = transient.value.importState as? OfflineImportUiState.Spreadsheet ?: return@launch
                     if (current.sameSelection(latest)) {
-                        transient.value = transient.value.copy(
-                            importState = current.copy(previewRows = rows, previewLoading = false, rangeError = null),
-                        )
+                        transient.update {
+                            it.copy(
+                                importState = current.copy(previewRows = rows, previewLoading = false, rangeError = null),
+                            )
+                        }
                     }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: Throwable) {
                     val current = transient.value.importState as? OfflineImportUiState.Spreadsheet ?: return@launch
                     if (current.sameSelection(latest)) {
-                        transient.value = transient.value.copy(
-                            importState = current.copy(
-                                previewLoading = false,
-                                rangeError = failure.message ?: "无法预览所选范围",
-                            ),
-                        )
+                        transient.update {
+                            it.copy(
+                                importState = current.copy(
+                                    previewLoading = false,
+                                    rangeError = failure.message ?: "无法预览所选范围",
+                                ),
+                            )
+                        }
                     }
                 }
             }
@@ -874,11 +938,11 @@ class OfflineViewModel(
         unlockCountdownJob = viewModelScope.launch {
             var remaining = seconds
             while (remaining > 0) {
-                transient.value = transient.value.copy(unlockRetryAfterSeconds = remaining)
+                transient.update { it.copy(unlockRetryAfterSeconds = remaining) }
                 delay(1_000L)
                 remaining -= 1
             }
-            transient.value = transient.value.copy(unlockRetryAfterSeconds = 0, error = null)
+            transient.update { it.copy(unlockRetryAfterSeconds = 0, error = null) }
         }
     }
 

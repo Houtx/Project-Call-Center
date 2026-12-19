@@ -96,6 +96,7 @@ internal class ApkDownloader(
             if (!temporary.renameTo(verifiedFile)) {
                 throw AppUpdateException(UpdateFailureReason.DOWNLOAD_FAILED, "Unable to finalize APK download")
             }
+            cleanupCachedFilesBlocking(keepFile = verifiedFile)
             VerifiedApk(release, verifiedFile)
         } catch (failure: AppUpdateException) {
             throw failure
@@ -103,6 +104,18 @@ internal class ApkDownloader(
             throw AppUpdateException(UpdateFailureReason.DOWNLOAD_FAILED, "Unable to download APK", failure)
         } finally {
             if (temporary.exists()) temporary.delete()
+        }
+    }
+
+    suspend fun cleanupCachedFiles(keepFile: File? = null) = withContext(Dispatchers.IO) {
+        cleanupCachedFilesBlocking(keepFile)
+    }
+
+    private fun cleanupCachedFilesBlocking(keepFile: File? = null) {
+        updateDirectory.listFiles().orEmpty().forEach { candidate ->
+            if (keepFile == null || candidate.absolutePath != keepFile.absolutePath) {
+                candidate.delete()
+            }
         }
     }
 

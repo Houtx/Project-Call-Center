@@ -2,6 +2,7 @@ package com.company.callcenter
 
 import android.content.Context
 import androidx.room.Room
+import com.company.callcenter.announcement.AppAnnouncementManager
 import com.company.callcenter.data.CallCenterRepository
 import com.company.callcenter.data.AppModeStore
 import com.company.callcenter.data.AutoDialSettingsStore
@@ -17,11 +18,14 @@ import com.company.callcenter.telephony.CallLogReader
 import com.company.callcenter.telephony.SimCallManager
 import com.company.callcenter.telephony.CallRecorder
 import com.company.callcenter.telemetry.UsageTelemetry
+import com.company.callcenter.update.AppUpdateManager
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
+import okhttp3.OkHttpClient
 
 class AppContainer(context: Context) {
     private val appContext = context.applicationContext
+    private val baseHttpClient = OkHttpClient()
     private val database = Room.databaseBuilder(
         appContext,
         CallCenterDatabase::class.java,
@@ -39,7 +43,7 @@ class AppContainer(context: Context) {
         "call-center-offline.db",
     ).addMigrations(OFFLINE_MIGRATION_1_2).build()
     private val session = SessionStore(appContext)
-    private val apiFactory = ApiFactory()
+    private val apiFactory = ApiFactory(baseHttpClient)
     private val callLogReader = CallLogReader(appContext)
     val appModeStore = AppModeStore(
         appContext,
@@ -48,8 +52,20 @@ class AppContainer(context: Context) {
     val autoDialSettings = AutoDialSettingsStore(appContext)
     val simCallManager = SimCallManager(appContext)
     val callRecorder = CallRecorder(appContext)
-    val usageTelemetry = UsageTelemetry(appContext)
+    val usageTelemetry = UsageTelemetry(appContext, baseHttpClient = baseHttpClient)
     val offlineImportService = OfflineImportService(appContext)
+    val updateManager by lazy {
+        AppUpdateManager(
+            context = appContext,
+            httpClient = AppUpdateManager.createHttpClient(baseHttpClient),
+        )
+    }
+    internal val announcementManager by lazy {
+        AppAnnouncementManager(
+            context = appContext,
+            client = AppAnnouncementManager.createClient(baseHttpClient),
+        )
+    }
 
     val repository = CallCenterRepository(
         context = appContext,
