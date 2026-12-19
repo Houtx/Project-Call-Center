@@ -9,9 +9,11 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -30,6 +32,8 @@ import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.FileOpen
+import androidx.compose.material.icons.outlined.KeyboardArrowDown
+import androidx.compose.material.icons.outlined.KeyboardArrowUp
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -45,6 +49,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -62,10 +67,109 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.company.callcenter.data.offline.OfflineImportBatch
 import com.company.callcenter.data.offline.OfflineImportSource
+import com.company.callcenter.data.offline.OfflineSpreadsheetRowRange
 import com.company.callcenter.offline.importing.SpreadsheetColumnPreview
+import java.text.NumberFormat
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import java.util.Locale
+
+internal const val DEFAULT_SPREADSHEET_PREVIEW_ROWS = 5
+
+internal data class SpreadsheetImportSummary(
+    val totalRowsLabel: String,
+    val totalRowsValue: String,
+    val totalRowsCaption: String,
+    val importScopeLabel: String,
+    val importScopeValue: String,
+    val importScopeCaption: String,
+    val isRangeInvalid: Boolean = false,
+)
+
+internal fun computeSpreadsheetImportSummary(
+    sheetRowCount: Int,
+    sheetLastRowNumber: Int,
+    sheetColumnCount: Int,
+    workbookTotalRowCount: Int,
+    sheetCount: Int,
+    skipHeader: Boolean,
+    firstPhysicalRow: Int?,
+    rangeMode: OfflineImportRangeMode,
+    selectedRange: OfflineSpreadsheetRowRange?,
+): SpreadsheetImportSummary {
+    val safeSheetRows = sheetRowCount.coerceAtLeast(0)
+    val isMultiSheet = sheetCount > 1
+    val isSparse = sheetLastRowNumber > safeSheetRows
+    val totalRowsLabel = if (isMultiSheet) "当前表总行数" else "表格总行数"
+    val totalRowsValue = "${formatRowCount(safeSheetRows)} 行"
+    val totalRowsCaption = when {
+        isMultiSheet && isSparse -> "全文件 ${formatRowCount(workbookTotalRowCount)} 行 · 最大行号 #${formatRowCount(sheetLastRowNumber)}"
+        isMultiSheet -> "全文件共 ${formatRowCount(workbookTotalRowCount)} 行"
+        isSparse -> "最大行号 #${formatRowCount(sheetLastRowNumber)}"
+        else -> "共 ${formatRowCount(sheetColumnCount)} 列"
+    }
+
+    return when (rangeMode) {
+        OfflineImportRangeMode.ALL -> {
+            val expectedRows = if (skipHeader) (safeSheetRows - 1).coerceAtLeast(0) else safeSheetRows
+            SpreadsheetImportSummary(
+                totalRowsLabel = totalRowsLabel,
+                totalRowsValue = totalRowsValue,
+                totalRowsCaption = totalRowsCaption,
+                importScopeLabel = "预计导入",
+                importScopeValue = "${formatRowCount(expectedRows)} 行",
+                importScopeCaption = if (skipHeader) "已跳过首行标题" else "含全部数据行",
+            )
+        }
+        OfflineImportRangeMode.CUSTOM -> {
+            if (selectedRange == null || selectedRange.endRowInclusive == null) {
+                SpreadsheetImportSummary(
+                    totalRowsLabel = totalRowsLabel,
+                    totalRowsValue = totalRowsValue,
+                    totalRowsCaption = totalRowsCaption,
+                    importScopeLabel = "本次范围",
+                    importScopeValue = "范围无效",
+                    importScopeCaption = "请检查起止行号",
+                    isRangeInvalid = true,
+                )
+            } else {
+                val start = selectedRange.startRow
+                val end = selectedRange.endRowInclusive
+                val span = (end - start + 1).coerceAtLeast(0)
+                val includesFirstRow = skipHeader && firstPhysicalRow != null && firstPhysicalRow in start..end
+                val effectiveSpan = (span - if (includesFirstRow) 1 else 0).coerceAtLeast(0)
+                val rangeCaption = if (includesFirstRow) {
+                    "第 ${formatRowCount(start)}–${formatRowCount(end)} 行（跳过首行）"
+                } else {
+                    "第 ${formatRowCount(start)}–${formatRowCount(end)} 行"
+                }
+                if (isSparse) {
+                    SpreadsheetImportSummary(
+                        totalRowsLabel = totalRowsLabel,
+                        totalRowsValue = totalRowsValue,
+                        totalRowsCaption = totalRowsCaption,
+                        importScopeLabel = "本次范围",
+                        importScopeValue = "${formatRowCount(start)}–${formatRowCount(end)} 行",
+                        importScopeCaption = "最多 ${formatRowCount(effectiveSpan)} 行" +
+                            if (includesFirstRow) "（跳过首行）" else "",
+                    )
+                } else {
+                    SpreadsheetImportSummary(
+                        totalRowsLabel = totalRowsLabel,
+                        totalRowsValue = totalRowsValue,
+                        totalRowsCaption = totalRowsCaption,
+                        importScopeLabel = "本次范围",
+                        importScopeValue = "${formatRowCount(effectiveSpan)} 行",
+                        importScopeCaption = rangeCaption,
+                    )
+                }
+            }
+        }
+    }
+}
+
+private fun formatRowCount(value: Int): String = NumberFormat.getIntegerInstance(Locale.CHINA).format(value)
 
 @Composable
 fun OfflineImportScreen(
@@ -95,155 +199,196 @@ fun OfflineImportScreen(
     }
     val modeLocked = state !is OfflineImportUiState.Idle
 
-    Column(
-        Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
-    ) {
-        TechSegmentedControl(
-            options = listOf(0 to "Excel / CSV", 1 to "复制粘贴"),
-            selected = mode,
-            onSelect = { mode = it },
-            enabled = !modeLocked,
-        )
-        if (modeLocked) {
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(12.dp),
-                color = TechPalette.PrimaryTint,
-                border = BorderStroke(1.dp, TechPalette.PrimaryBorder),
-            ) {
-                Text(
-                    when (state) {
-                        is OfflineImportUiState.Spreadsheet,
-                        OfflineImportUiState.Loading -> "正在处理已选择的表格；请先点击下方“重新选择”，再切换导入方式。"
-                        is OfflineImportUiState.PastePreview ->
-                            "正在预览粘贴内容；请先点击下方“重新选择”，再切换导入方式。"
-                        is OfflineImportUiState.Completed -> "本次导入已完成；点击“继续导入”后可重新选择导入方式。"
-                        OfflineImportUiState.Idle -> ""
-                    },
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = TechPalette.PrimaryDark,
-                )
-            }
-        }
-
-        when (val importState = state) {
-            OfflineImportUiState.Idle -> if (mode == 0) {
-                SpreadsheetPicker {
-                    // Android vendors assign inconsistent MIME types to CSV and spreadsheet files.
-                    // The parser validates the actual file signature after selection.
-                    filePicker.launch(arrayOf("*/*"))
-                }
-            } else {
-                PasteEditor(pasteText, { pasteText = it }, { onPreviewPaste(pasteText) })
-            }
-            OfflineImportUiState.Loading -> {
-                TechCard(
-                    cornerRadius = 20.dp,
-                    contentPadding = PaddingValues(horizontal = 24.dp, vertical = 32.dp),
-                ) {
-                    Column(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(14.dp),
-                    ) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(36.dp),
-                            strokeWidth = 3.dp,
-                            color = TechPalette.Primary,
-                            trackColor = TechPalette.PrimaryTint,
-                        )
-                        Text(
-                            "正在检查文件结构和生成预览…",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = TechPalette.InkSecondary,
-                        )
-                    }
-                }
-            }
-            is OfflineImportUiState.Spreadsheet -> SpreadsheetSelection(
-                state = importState,
-                onSelectSheet = onSelectSheet,
-                onSelectPhoneColumn = onSelectPhoneColumn,
-                onSkipHeaderChange = onSkipHeaderChange,
-                onRangeModeChange = onRangeModeChange,
-                onStartRowChange = onStartRowChange,
-                onEndRowChange = onEndRowChange,
-                onConfirm = onConfirmSpreadsheet,
-                onCancel = onReset,
+    Column(modifier = Modifier.fillMaxSize()) {
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            TechSegmentedControl(
+                options = listOf(0 to "Excel / CSV", 1 to "复制粘贴"),
+                selected = mode,
+                onSelect = { mode = it },
+                enabled = !modeLocked,
             )
-            is OfflineImportUiState.PastePreview -> {
-                PasteEditor(pasteText, { pasteText = it }, { onPreviewPaste(pasteText) })
-                ImportSummary(
-                    valid = importState.parsed.validCount,
-                    invalid = importState.parsed.invalidCount + importState.parsed.blankCount,
-                    duplicates = importState.parsed.duplicateCount,
-                )
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    TechSoftButton(
-                        onClick = onReset,
-                        height = 46.dp,
-                        modifier = Modifier.weight(0.95f),
-                    ) {
-                        Text("重新选择", style = MaterialTheme.typography.labelLarge)
-                    }
-                    TechGradientButton(
-                        onClick = onConfirmPaste,
-                        enabled = pasteText == importState.source && importState.parsed.validCount > 0,
-                        height = 46.dp,
-                        modifier = Modifier.weight(1.25f),
-                    ) {
-                        Text("导入 ${importState.parsed.validCount} 个", style = MaterialTheme.typography.labelLarge)
-                    }
+            if (modeLocked) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    color = TechPalette.PrimaryTint,
+                    border = BorderStroke(1.dp, TechPalette.PrimaryBorder),
+                ) {
+                    Text(
+                        when (state) {
+                            is OfflineImportUiState.Spreadsheet,
+                            OfflineImportUiState.Loading -> "正在处理已选择的表格；如需切换导入方式，请点击底部“重新选择”。"
+                            is OfflineImportUiState.PastePreview ->
+                                "正在预览粘贴内容；如需切换导入方式，请点击底部“重新选择”。"
+                            is OfflineImportUiState.Completed -> "本次导入已完成；点击“继续导入”后可重新选择导入方式。"
+                            OfflineImportUiState.Idle -> ""
+                        },
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TechPalette.PrimaryDark,
+                    )
                 }
             }
-            is OfflineImportUiState.Completed -> {
-                TechCard(
-                    cornerRadius = 22.dp,
-                    contentPadding = PaddingValues(22.dp),
-                ) {
-                    Column(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
+
+            when (val importState = state) {
+                OfflineImportUiState.Idle -> if (mode == 0) {
+                    SpreadsheetPicker {
+                        // Android vendors assign inconsistent MIME types to CSV and spreadsheet files.
+                        // The parser validates the actual file signature after selection.
+                        filePicker.launch(arrayOf("*/*"))
+                    }
+                } else {
+                    PasteEditor(pasteText, { pasteText = it }, { onPreviewPaste(pasteText) })
+                }
+                OfflineImportUiState.Loading -> {
+                    TechCard(
+                        cornerRadius = 20.dp,
+                        contentPadding = PaddingValues(horizontal = 24.dp, vertical = 32.dp),
                     ) {
-                        TechIconBadge(
-                            icon = Icons.Outlined.CheckCircle,
-                            tint = TechPalette.Emerald,
-                            containerColor = TechPalette.EmeraldTint,
-                            size = 56.dp,
-                            iconSize = 30.dp,
-                        )
-                        Text(
-                            "导入完成",
-                            style = MaterialTheme.typography.headlineSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = TechPalette.InkPrimary,
-                        )
-                        ImportSummary(
-                            valid = importState.result.addedCount,
-                            invalid = importState.result.invalidCount,
-                            duplicates = importState.result.duplicateCount,
-                            validLabel = "新增",
-                        )
-                        Spacer(Modifier.height(2.dp))
-                        TechGradientButton(
-                            onClick = onReset,
-                            height = 48.dp,
+                        Column(
                             modifier = Modifier.fillMaxWidth(),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(14.dp),
                         ) {
-                            Text("继续导入", style = MaterialTheme.typography.labelLarge)
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(36.dp),
+                                strokeWidth = 3.dp,
+                                color = TechPalette.Primary,
+                                trackColor = TechPalette.PrimaryTint,
+                            )
+                            Text(
+                                "正在检查文件结构和生成预览…",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = TechPalette.InkSecondary,
+                            )
+                        }
+                    }
+                }
+                is OfflineImportUiState.Spreadsheet -> SpreadsheetSelection(
+                    state = importState,
+                    onSelectSheet = onSelectSheet,
+                    onSelectPhoneColumn = onSelectPhoneColumn,
+                    onSkipHeaderChange = onSkipHeaderChange,
+                    onRangeModeChange = onRangeModeChange,
+                    onStartRowChange = onStartRowChange,
+                    onEndRowChange = onEndRowChange,
+                )
+                is OfflineImportUiState.PastePreview -> {
+                    PasteEditor(pasteText, { pasteText = it }, { onPreviewPaste(pasteText) })
+                    ImportSummary(
+                        valid = importState.parsed.validCount,
+                        invalid = importState.parsed.invalidCount + importState.parsed.blankCount,
+                        duplicates = importState.parsed.duplicateCount,
+                    )
+                }
+                is OfflineImportUiState.Completed -> {
+                    TechCard(
+                        cornerRadius = 22.dp,
+                        contentPadding = PaddingValues(22.dp),
+                    ) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            TechIconBadge(
+                                icon = Icons.Outlined.CheckCircle,
+                                tint = TechPalette.Emerald,
+                                containerColor = TechPalette.EmeraldTint,
+                                size = 56.dp,
+                                iconSize = 30.dp,
+                            )
+                            Text(
+                                "导入完成",
+                                style = MaterialTheme.typography.headlineSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = TechPalette.InkPrimary,
+                            )
+                            ImportSummary(
+                                valid = importState.result.addedCount,
+                                invalid = importState.result.invalidCount,
+                                duplicates = importState.result.duplicateCount,
+                                validLabel = "新增",
+                            )
+                            Spacer(Modifier.height(2.dp))
+                            TechGradientButton(
+                                onClick = onReset,
+                                height = 48.dp,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text("继续导入", style = MaterialTheme.typography.labelLarge)
+                            }
                         }
                     }
                 }
             }
+            ImportHistory(importBatches, onDeleteImport)
+            Spacer(Modifier.height(4.dp))
         }
-        ImportHistory(importBatches, onDeleteImport)
-        Spacer(Modifier.height(4.dp))
+
+        when (val importState = state) {
+            is OfflineImportUiState.Spreadsheet -> StickyImportActionBar(
+                primaryLabel = "确认导入",
+                primaryEnabled = importState.rangeError == null && !importState.previewLoading,
+                onCancel = onReset,
+                onConfirm = onConfirmSpreadsheet,
+            )
+            is OfflineImportUiState.PastePreview -> StickyImportActionBar(
+                primaryLabel = "导入 ${importState.parsed.validCount} 个",
+                primaryEnabled = pasteText == importState.source && importState.parsed.validCount > 0,
+                onCancel = onReset,
+                onConfirm = onConfirmPaste,
+            )
+            else -> Unit
+        }
+    }
+}
+
+@Composable
+private fun StickyImportActionBar(
+    primaryLabel: String,
+    primaryEnabled: Boolean,
+    onCancel: () -> Unit,
+    onConfirm: () -> Unit,
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        color = TechPalette.Surface,
+        shadowElevation = 8.dp,
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            HorizontalDivider(color = TechPalette.BorderSubtle)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                TechSoftButton(
+                    onClick = onCancel,
+                    height = 46.dp,
+                    modifier = Modifier.weight(0.9f),
+                ) {
+                    Text("重新选择", style = MaterialTheme.typography.labelLarge)
+                }
+                TechGradientButton(
+                    onClick = onConfirm,
+                    enabled = primaryEnabled,
+                    height = 46.dp,
+                    modifier = Modifier.weight(1.35f),
+                ) {
+                    Text(primaryLabel, style = MaterialTheme.typography.labelLarge)
+                }
+            }
+        }
     }
 }
 
@@ -305,6 +450,7 @@ private fun SpreadsheetPicker(onPick: () -> Unit) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SpreadsheetSelection(
     state: OfflineImportUiState.Spreadsheet,
@@ -314,10 +460,23 @@ private fun SpreadsheetSelection(
     onRangeModeChange: (OfflineImportRangeMode) -> Unit,
     onStartRowChange: (String) -> Unit,
     onEndRowChange: (String) -> Unit,
-    onConfirm: () -> Unit,
-    onCancel: () -> Unit,
 ) {
-    val phoneColumn = state.selectedSheet.columns.first { it.index == state.phoneColumnIndex }
+    val sheet = state.selectedSheet
+    val phoneColumn = sheet.columns.first { it.index == state.phoneColumnIndex }
+    val workbookTotalRows = remember(state.session.preview.sheets) {
+        state.session.preview.sheets.sumOf { it.rowCount }
+    }
+    val summary = computeSpreadsheetImportSummary(
+        sheetRowCount = sheet.rowCount,
+        sheetLastRowNumber = sheet.lastRowNumber,
+        sheetColumnCount = sheet.columns.size,
+        workbookTotalRowCount = workbookTotalRows,
+        sheetCount = state.session.preview.sheets.size,
+        skipHeader = state.skipHeader,
+        firstPhysicalRow = phoneColumn.previewRows.firstOrNull()?.rowNumber,
+        rangeMode = state.rangeMode,
+        selectedRange = state.selectedRange(),
+    )
 
     TechCard(
         cornerRadius = 20.dp,
@@ -335,7 +494,7 @@ private fun SpreadsheetSelection(
                 size = 42.dp,
                 iconSize = 22.dp,
             )
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                 Text(
                     state.session.displayName,
                     style = MaterialTheme.typography.titleMedium,
@@ -344,7 +503,10 @@ private fun SpreadsheetSelection(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
                     TechPillBadge(
                         text = state.session.preview.format.name,
                         textColor = TechPalette.PrimaryDark,
@@ -356,8 +518,38 @@ private fun SpreadsheetSelection(
                         containerColor = TechPalette.SurfaceSoft,
                         borderColor = TechPalette.BorderSubtle,
                     )
+                    TechPillBadge(
+                        text = "共 ${formatRowCount(sheet.rowCount)} 行",
+                        textColor = TechPalette.PrimaryDark,
+                        containerColor = TechPalette.PrimaryTint,
+                        borderColor = TechPalette.PrimaryBorder,
+                    )
                 }
             }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Max),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            SpreadsheetStatBox(
+                label = summary.totalRowsLabel,
+                value = summary.totalRowsValue,
+                caption = summary.totalRowsCaption,
+                accentColor = TechPalette.PrimaryDark,
+                containerColor = TechPalette.PrimaryTint,
+                borderColor = TechPalette.PrimaryBorder,
+                modifier = Modifier.weight(1f).fillMaxHeight(),
+            )
+            SpreadsheetStatBox(
+                label = summary.importScopeLabel,
+                value = summary.importScopeValue,
+                caption = summary.importScopeCaption,
+                accentColor = if (summary.isRangeInvalid) TechPalette.Rose else TechPalette.Emerald,
+                containerColor = if (summary.isRangeInvalid) TechPalette.RoseTint else TechPalette.EmeraldTint,
+                borderColor = if (summary.isRangeInvalid) TechPalette.RoseBorder else TechPalette.EmeraldBorder,
+                modifier = Modifier.weight(1f).fillMaxHeight(),
+            )
         }
 
         HorizontalDivider(color = TechPalette.BorderSubtle)
@@ -365,15 +557,15 @@ private fun SpreadsheetSelection(
         if (state.session.preview.sheets.size > 1) {
             SelectorField(
                 label = "工作表",
-                value = state.selectedSheet.name,
-                options = state.session.preview.sheets.map { it.id to it.name },
+                value = sheet.name,
+                options = state.session.preview.sheets.map { it.id to "${it.name}（${formatRowCount(it.rowCount)} 行）" },
                 onSelect = onSelectSheet,
             )
         }
         SelectorField(
             label = "手机号所在列",
             value = phoneColumn.displayLabel(),
-            options = state.selectedSheet.columns.map { it.index to it.displayLabel() },
+            options = sheet.columns.map { it.index to it.displayLabel() },
             onSelect = onSelectPhoneColumn,
         )
 
@@ -442,7 +634,7 @@ private fun SpreadsheetSelection(
                 )
             }
             Text(
-                "按表格中可见的实际行号计算，包含起始行和结束行；本表最后一行是 ${state.selectedSheet.lastRowNumber}。",
+                "按表格中可见的实际行号计算，包含起始行和结束行；本表共 ${formatRowCount(sheet.rowCount)} 行（最后一行 #${formatRowCount(sheet.lastRowNumber)}）。",
                 style = MaterialTheme.typography.bodySmall,
                 color = TechPalette.InkTertiary,
             )
@@ -465,19 +657,51 @@ private fun SpreadsheetSelection(
     }
 
     SpreadsheetPreviewList(state, phoneColumn)
+}
 
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        TechSoftButton(
-            onClick = onCancel,
-            height = 46.dp,
-            modifier = Modifier.weight(0.95f),
-        ) { Text("重新选择", style = MaterialTheme.typography.labelLarge) }
-        TechGradientButton(
-            onClick = onConfirm,
-            enabled = state.rangeError == null && !state.previewLoading,
-            height = 46.dp,
-            modifier = Modifier.weight(1.25f),
-        ) { Text("确认导入", style = MaterialTheme.typography.labelLarge) }
+@Composable
+private fun SpreadsheetStatBox(
+    label: String,
+    value: String,
+    caption: String,
+    accentColor: Color,
+    containerColor: Color,
+    borderColor: Color,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(14.dp),
+        color = containerColor,
+        border = BorderStroke(1.dp, borderColor),
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                color = TechPalette.InkSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = value,
+                style = MaterialTheme.typography.titleLarge.copy(fontFeatureSettings = "tnum"),
+                fontWeight = FontWeight.Bold,
+                color = accentColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = caption,
+                style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                color = TechPalette.InkTertiary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
     }
 }
 
@@ -486,21 +710,51 @@ private fun SpreadsheetPreviewList(
     state: OfflineImportUiState.Spreadsheet,
     phoneColumn: SpreadsheetColumnPreview,
 ) {
+    var expanded by remember(
+        state.selectedSheetId,
+        state.phoneColumnIndex,
+        state.rangeMode,
+        state.startRowText,
+        state.endRowText,
+    ) { mutableStateOf(false) }
+    val hasMoreRows = state.previewRows.size > DEFAULT_SPREADSHEET_PREVIEW_ROWS
+    val visibleRows = if (expanded || !hasMoreRows) {
+        state.previewRows
+    } else {
+        state.previewRows.take(DEFAULT_SPREADSHEET_PREVIEW_ROWS)
+    }
+
     TechCard(
         cornerRadius = 18.dp,
         contentPadding = PaddingValues(16.dp),
     ) {
-        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text("所选范围前 20 行预览", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
-            Text(
-                "只保留标准化后 11 位的号码，其余内容会过滤",
-                style = MaterialTheme.typography.bodySmall,
-                color = TechPalette.InkTertiary,
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f).padding(end = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    if (visibleRows.isNotEmpty()) "数据预览（前 ${visibleRows.size} 行）" else "数据预览",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                )
+                Text(
+                    "只保留标准化后 11 位号码，其余自动过滤",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TechPalette.InkTertiary,
+                )
+            }
+            TechPillBadge(
+                text = "共 ${formatRowCount(state.selectedSheet.rowCount)} 行",
+                textColor = TechPalette.PrimaryDark,
+                containerColor = TechPalette.PrimaryTint,
+                borderColor = TechPalette.PrimaryBorder,
             )
         }
         if (state.previewLoading) {
             Row(
-                Modifier.padding(vertical = 14.dp),
+                Modifier.padding(vertical = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
@@ -511,7 +765,7 @@ private fun SpreadsheetPreviewList(
                 )
                 Text("正在刷新范围预览…", style = MaterialTheme.typography.bodySmall, color = TechPalette.InkSecondary)
             }
-        } else if (state.previewRows.isEmpty()) {
+        } else if (visibleRows.isEmpty()) {
             Text(
                 "所选范围没有可预览内容",
                 modifier = Modifier.padding(vertical = 12.dp),
@@ -520,12 +774,12 @@ private fun SpreadsheetPreviewList(
             )
         } else {
             Column(verticalArrangement = Arrangement.spacedBy(0.dp)) {
-                state.previewRows.forEachIndexed { index, sample ->
+                visibleRows.forEachIndexed { index, sample ->
                     val firstPhysicalRow = phoneColumn.previewRows.firstOrNull()?.rowNumber
                     val skippedAsHeader = state.skipHeader && sample.rowNumber == firstPhysicalRow
                     val valid = sample.normalizedPhone != null
                     Row(
-                        Modifier.fillMaxWidth().padding(vertical = 10.dp),
+                        Modifier.fillMaxWidth().padding(vertical = 7.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
@@ -543,7 +797,7 @@ private fun SpreadsheetPreviewList(
                                 color = TechPalette.InkTertiary,
                             )
                         }
-                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
                             Text(
                                 sample.rawValue.ifBlank { "（空白）" },
                                 style = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum"),
@@ -582,8 +836,32 @@ private fun SpreadsheetPreviewList(
                             )
                         }
                     }
-                    if (index != state.previewRows.lastIndex) {
+                    if (index != visibleRows.lastIndex) {
                         HorizontalDivider(color = TechPalette.BorderSubtle)
+                    }
+                }
+                if (hasMoreRows) {
+                    HorizontalDivider(color = TechPalette.BorderSubtle)
+                    TextButton(
+                        onClick = { expanded = !expanded },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            if (expanded) {
+                                "收起预览（仅看前 $DEFAULT_SPREADSHEET_PREVIEW_ROWS 行）"
+                            } else {
+                                "展开更多预览（查看前 ${state.previewRows.size} 行）"
+                            },
+                            style = MaterialTheme.typography.labelMedium,
+                            color = TechPalette.Primary,
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Icon(
+                            imageVector = if (expanded) Icons.Outlined.KeyboardArrowUp else Icons.Outlined.KeyboardArrowDown,
+                            contentDescription = null,
+                            tint = TechPalette.Primary,
+                            modifier = Modifier.size(18.dp),
+                        )
                     }
                 }
             }
