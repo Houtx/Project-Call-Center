@@ -1,26 +1,28 @@
 package com.company.callcenter.ui
 
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Campaign
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -44,17 +46,35 @@ import kotlinx.coroutines.delay
 
 @Composable
 internal fun StartupAnnouncementGate(checking: Boolean) {
-    Box(
-        modifier = Modifier.fillMaxSize().safeDrawingPadding(),
-        contentAlignment = Alignment.Center,
-    ) {
-        if (checking) {
-            Column(
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                CircularProgressIndicator()
-                Text("正在读取公司公告", style = MaterialTheme.typography.bodyMedium)
+    TechAppCanvas {
+        Box(
+            modifier = Modifier.fillMaxSize().safeDrawingPadding().padding(24.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (checking) {
+                TechCard(
+                    modifier = Modifier.widthIn(max = 280.dp),
+                    cornerRadius = 22.dp,
+                    contentPadding = PaddingValues(horizontal = 24.dp, vertical = 26.dp),
+                ) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(30.dp),
+                            strokeWidth = 3.dp,
+                            color = TechPalette.Primary,
+                            trackColor = TechPalette.PrimaryTint,
+                        )
+                        Text(
+                            "正在读取公司公告",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = TechPalette.InkPrimary,
+                        )
+                    }
+                }
             }
         }
     }
@@ -95,38 +115,43 @@ internal fun StartupAnnouncementDialog(
                     .fillMaxWidth()
                     .widthIn(max = 520.dp)
                     .heightIn(max = maxHeight),
-                shape = RoundedCornerShape(8.dp),
-                color = MaterialTheme.colorScheme.surface,
-                tonalElevation = 6.dp,
-                shadowElevation = 12.dp,
+                shape = RoundedCornerShape(24.dp),
+                color = TechPalette.Surface,
+                border = BorderStroke(1.dp, TechPalette.BorderSubtle),
+                shadowElevation = 16.dp,
             ) {
                 Column {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(4.dp)
+                            .background(TechPalette.PrimaryGradient),
+                    )
                     Row(
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 22.dp, vertical = 20.dp),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(14.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Surface(
-                            modifier = Modifier.size(40.dp),
-                            shape = RoundedCornerShape(8.dp),
-                            color = MaterialTheme.colorScheme.primaryContainer,
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    Icons.Outlined.Campaign,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                                )
-                            }
-                        }
-                        Text(
-                            announcement.title,
+                        TechBrandEmblem(icon = Icons.Outlined.Campaign, size = 44.dp)
+                        Column(
                             modifier = Modifier.weight(1f),
-                            style = MaterialTheme.typography.titleLarge,
-                            fontWeight = FontWeight.SemiBold,
-                        )
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            TechPillBadge(
+                                text = "系统公告",
+                                textColor = TechPalette.Primary,
+                                containerColor = TechPalette.PrimaryTint,
+                                dotColor = TechPalette.Cyan,
+                            )
+                            Text(
+                                announcement.title,
+                                style = MaterialTheme.typography.titleLarge,
+                                fontWeight = FontWeight.Bold,
+                                color = TechPalette.InkPrimary,
+                            )
+                        }
                     }
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    HorizontalDivider(color = TechPalette.BorderSubtle)
                     Text(
                         announcement.content,
                         modifier = Modifier
@@ -135,22 +160,25 @@ internal fun StartupAnnouncementDialog(
                             .verticalScroll(rememberScrollState())
                             .padding(horizontal = 22.dp, vertical = 20.dp),
                         style = MaterialTheme.typography.bodyLarge,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = TechPalette.InkSecondary,
                     )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                    Button(
-                        enabled = remainingSeconds == 0,
-                        onClick = onRead,
-                        modifier = Modifier.fillMaxWidth().padding(16.dp).heightIn(min = 48.dp),
-                        shape = RoundedCornerShape(8.dp),
-                    ) {
-                        Text(
-                            if (remainingSeconds == 0) {
-                                "已读并关闭"
-                            } else {
-                                "已读并关闭（${remainingSeconds} 秒）"
-                            },
-                        )
+                    HorizontalDivider(color = TechPalette.BorderSubtle)
+                    Box(modifier = Modifier.fillMaxWidth().padding(18.dp)) {
+                        TechGradientButton(
+                            enabled = remainingSeconds == 0,
+                            onClick = onRead,
+                            height = 48.dp,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                if (remainingSeconds == 0) {
+                                    "已读并关闭"
+                                } else {
+                                    "已读并关闭（${remainingSeconds} 秒）"
+                                },
+                                style = MaterialTheme.typography.labelLarge,
+                            )
+                        }
                     }
                 }
             }
