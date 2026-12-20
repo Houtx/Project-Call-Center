@@ -257,7 +257,7 @@ flowchart LR
 ### 离线版主要能力
 
 - 支持 XLSX、XLSM、旧版 XLS、CSV、TSV 文件，也可以直接复制粘贴号码。
-- 导入时可选择姓名列和手机号列，预览前 20 条数据，并选择全部数据或自定义行范围。
+- 导入时自动标注文件总行数与预计导入行数，可选择手机号所在列和是否跳过首行标题，默认精简预览前 5 行（支持一键展开查看前 20 行），支持全部数据或自定义行范围，并在底部固定确认导入操作栏。
 - 保留导入时间和导入历史；导错后可以按导入记录批量删除对应数据。
 - 待呼、未接通和全部任务均显示总数，列表采用 100 条滚动窗口，呼完一条再补一条。
 - 支持按创建日期、呼叫状态、导入批次和号码筛选任务，便于再次联系指定时间段内未接通的号码。
@@ -276,7 +276,7 @@ flowchart LR
   <img src="docs/screenshots/mobile/offline-import-preview.png" width="30%" alt="离线表格导入预览">
   <img src="docs/screenshots/mobile/offline-statistics.png" width="30%" alt="离线外呼统计">
 </p>
-<p align="center"><sub>待呼任务与总数 · 导入列映射和前 20 条预览 · 本机外呼统计</sub></p>
+<p align="center"><sub>待呼任务与总数 · 表格总行数标注与前 5 行精简预览 · 本机外呼统计</sub></p>
 
 <p align="center">
   <img src="docs/screenshots/mobile/offline-history.png" width="32%" alt="离线通话历史">
