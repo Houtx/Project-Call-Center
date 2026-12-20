@@ -122,6 +122,36 @@
               <option value="averageDurationSeconds">平均通话时长</option>
             </select>
           </div>
+          <form id="map-device-search-form" class="map-toolbar-group map-device-search" autocomplete="off">
+            <label for="map-device-search">设备查询</label>
+            <div class="map-search-input-wrap">
+              <input
+                type="search"
+                id="map-device-search"
+                class="map-search-input"
+                placeholder="输入安装标识（4~10 位）"
+                maxlength="64"
+                spellcheck="false"
+                aria-label="按安装标识查询设备定位"
+              >
+              <button
+                type="button"
+                id="map-device-clear"
+                class="map-search-clear"
+                title="清空设备查询"
+                aria-label="清空设备查询"
+                hidden
+              >×</button>
+              <div
+                id="map-search-results"
+                class="map-search-results"
+                role="listbox"
+                aria-label="匹配的设备候选"
+                hidden
+              ></div>
+            </div>
+            <button type="submit" id="map-device-search-btn" class="map-apply-btn">定位</button>
+          </form>
           <span id="map-status" class="map-status" aria-live="polite"></span>
         </div>
         <div class="map-stage">
@@ -149,12 +179,13 @@
               </div>
               <button type="button" id="track-exit-btn" class="track-exit-btn" title="退出轨迹视图并返回设备分布">✕ 退出轨迹</button>
             </div>
+            <div id="track-device-meta" class="track-device-meta" hidden></div>
             <div id="track-summary" class="track-summary-grid"></div>
             <div id="track-timeline" class="track-timeline"></div>
           </div>
         </div>
         <p id="map-error" class="map-error" role="alert" hidden></p>
-        <p class="map-note">缩小地图查看区域聚合，放大至街区级别查看匿名设备点并支持查看按日作业轨迹。圆点大小表示当前选择的指标。</p>
+        <p class="map-note">缩小地图查看区域聚合，放大至街区级别查看匿名设备点；也可直接输入安装标识编码或点击下方“最近活跃安装”列表中的标识一键定位并查看按日打卡轨迹。</p>
       </article>
     </section>
 

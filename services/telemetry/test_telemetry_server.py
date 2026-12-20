@@ -259,6 +259,94 @@ class TelemetryServerTest(unittest.TestCase):
                 ).fetchone()["value"]
             self.assertEqual(2, location_count)
 
+    def test_device_search_and_track_include_profile_and_history_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            database = TelemetryDatabase(
+                Path(directory) / "telemetry.sqlite3",
+                b"identifier-secret",
+                30,
+                encode_password("initial administrator password"),
+            )
+            today = dt.datetime.now(dt.timezone.utc).date()
+            older_date = (today - dt.timedelta(days=10)).isoformat()
+            recent_date = today.isoformat()
+
+            located_payload = payload("11111111-1111-4111-8111-111111111111")
+            located_payload.update({
+                "date": recent_date,
+                "appVersion": "0.7.7",
+                "mode": "offline",
+                "dailyMetrics": [{
+                    "date": older_date,
+                    "mode": "offline",
+                    "callCount": 6,
+                    "connectedCount": 3,
+                    "notConnectedCount": 3,
+                    "unknownCount": 0,
+                    "totalDurationSeconds": 180,
+                }],
+                "locations": [{
+                    "date": older_date,
+                    "latitudeE7": 312_304_160,
+                    "longitudeE7": 1_214_737_010,
+                    "accuracyMeters": 14.5,
+                    "capturedAt": f"{older_date}T09:00:00Z",
+                }],
+            })
+            unlocated_payload = payload("22222222-2222-4222-8222-222222222222")
+            unlocated_payload.update({
+                "date": recent_date,
+                "appVersion": "0.7.6",
+                "mode": "online",
+                "locations": [],
+            })
+            database.ingest(validate_payload(located_payload), "203.0.113.10", "CN")
+            database.ingest(validate_payload(unlocated_payload), "203.0.113.11", "CN")
+
+            dashboard = database.dashboard(30)
+            recent_by_version = {row["app_version"]: row for row in dashboard["recent"]}
+            located_key = recent_by_version["0.7.7"]["device_key"]
+            unlocated_key = recent_by_version["0.7.6"]["device_key"]
+            self.assertEqual(64, len(located_key))
+            self.assertEqual(located_key[:10], recent_by_version["0.7.7"]["installation"])
+
+            # Search by uppercase 6-char prefix
+            search_res = database.search_devices(located_key[:6].upper(), limit=10)
+            self.assertFalse(search_res["truncated"])
+            self.assertEqual(1, len(search_res["matches"]))
+            match = search_res["matches"][0]
+            self.assertEqual(located_key, match["deviceKey"])
+            self.assertEqual(located_key[:10], match["installation"])
+            self.assertEqual("0.7.7", match["appVersion"])
+            self.assertEqual("offline", match["mode"])
+            self.assertEqual(1, match["locationCount"])
+            self.assertEqual(older_date, match["latestLocationDate"])
+            self.assertAlmostEqual(31.230416, match["latestLatitude"], places=5)
+
+            # Search device without location
+            unlocated_res = database.search_devices(unlocated_key[:10], limit=10)
+            self.assertEqual(1, len(unlocated_res["matches"]))
+            self.assertEqual(0, unlocated_res["matches"][0]["locationCount"])
+            self.assertIsNone(unlocated_res["matches"][0]["latestLocationDate"])
+
+            # Track for narrow range (today only) still exposes historical latestLocationDate
+            empty_window_track = database.device_track(located_key, recent_date, recent_date)
+            self.assertEqual(0, empty_window_track["totalPoints"])
+            self.assertTrue(empty_window_track["device"]["exists"])
+            self.assertEqual(older_date, empty_window_track["device"]["latestLocationDate"])
+            self.assertEqual(1, empty_window_track["device"]["locationCount"])
+
+            # Track for historical range returns the location and daily metrics
+            full_track = database.device_track(located_key, older_date, recent_date)
+            self.assertEqual(1, full_track["totalPoints"])
+            self.assertEqual(6, full_track["metrics"]["calls"])
+            self.assertEqual(older_date, full_track["points"][0]["date"])
+
+            # Track for non-existent device clearly marks exists = False
+            missing_track = database.device_track("0000000000", older_date, recent_date)
+            self.assertEqual(0, missing_track["totalPoints"])
+            self.assertFalse(missing_track["device"]["exists"])
+
     def test_location_retention_cleanup_runs_during_ingest(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             database = TelemetryDatabase(
@@ -359,6 +447,7 @@ class TelemetryServerTest(unittest.TestCase):
                 self.assertEqual(401, request(
                     "GET", "/admin/api/map?days=30&zoom=8&bbox=120,30,123,33"
                 )[0])
+                self.assertEqual(401, request("GET", "/admin/api/device/search?q=a1b2")[0])
 
                 status, headers, _ = request(
                     "POST",
@@ -404,6 +493,27 @@ class TelemetryServerTest(unittest.TestCase):
                     cookie=old_cookie,
                 )[0])
 
+                # Device search endpoint
+                status, _, body = request(
+                    "GET",
+                    "/admin/api/device/search?q=a1b2&limit=5",
+                    cookie=old_cookie,
+                )
+                self.assertEqual(200, status)
+                search_resp = json.loads(body)
+                self.assertEqual("a1b2", search_resp["query"])
+                self.assertEqual([], search_resp["matches"])
+                self.assertFalse(search_resp["truncated"])
+                self.assertEqual(400, request(
+                    "GET", "/admin/api/device/search?q=abc", cookie=old_cookie
+                )[0])
+                self.assertEqual(400, request(
+                    "GET", "/admin/api/device/search?q=zzzz", cookie=old_cookie
+                )[0])
+                self.assertEqual(400, request(
+                    "GET", "/admin/api/device/search?q=a1b2&limit=99", cookie=old_cookie
+                )[0])
+
                 # Device track endpoint
                 status, _, body = request(
                     "GET",
@@ -415,6 +525,7 @@ class TelemetryServerTest(unittest.TestCase):
                 self.assertEqual("a1b2c3d4e5", track_resp["installation"])
                 self.assertEqual(0, track_resp["totalPoints"])
                 self.assertEqual(list, type(track_resp["points"]))
+                self.assertFalse(track_resp["device"]["exists"])
 
                 # Invalid device track installation
                 self.assertEqual(400, request(

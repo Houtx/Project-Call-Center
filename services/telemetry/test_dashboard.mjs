@@ -39,6 +39,7 @@ const sample = {
   },
   recent: [{
     installation: 'a1b2c3d4e5',
+    device_key: 'a1b2c3d4e5000000000000000000000000000000000000000000000000000001',
     last_seen_at: '2026-08-20T05:00:00Z',
     app_version: '0.6.6',
     android_api: 35,
@@ -357,5 +358,215 @@ document.querySelector('#track-exit-btn').click();
 assert.equal(document.querySelector('#map-track-panel').hidden, true);
 assert.equal(document.querySelectorAll('#track-timeline .track-timeline-item').length, 0);
 assert.equal(document.querySelectorAll('#track-summary .track-summary-item').length, 0);
+
+// Test device search validation, multi-match candidates, historical fallback, and table locate
+const deviceSearchInput = document.querySelector('#map-device-search');
+const deviceSearchForm = document.querySelector('#map-device-search-form');
+assert.ok(deviceSearchInput);
+assert.ok(document.querySelector('#recent .install-locate-btn'));
+
+// Invalid short input shows validation error without hitting API
+const callsBeforeInvalid = fetchCalls.length;
+deviceSearchInput.value = 'ab';
+deviceSearchForm.dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }));
+await new Promise((resolve) => setTimeout(resolve, 0));
+assert.equal(fetchCalls.length, callsBeforeInvalid);
+assert.equal(document.querySelector('#map-error').hidden, false);
+assert.match(document.querySelector('#map-error').textContent, /4 至 64 位/);
+
+// Mock search & track endpoints
+const dev1Key = 'a1b2c3d4e5000000000000000000000000000000000000000000000000000001';
+const dev2Key = 'a1b2ffffff000000000000000000000000000000000000000000000000000002';
+dom.window.fetch = async (url, options = {}) => {
+  fetchCalls.push({ url, options });
+  if (url.startsWith('/admin/api/device/search?')) {
+    const q = new URL(url, 'https://call.example.test').searchParams.get('q');
+    if (q === 'deadbeef') {
+      return { ok: true, status: 200, json: async () => ({ query: q, truncated: false, matches: [] }) };
+    }
+    if (q === 'a1b2') {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          query: q,
+          truncated: false,
+          matches: [
+            {
+              exists: true,
+              installation: 'a1b2c3d4e5',
+              deviceKey: dev1Key,
+              mode: 'offline',
+              appVersion: '0.7.7',
+              androidApi: 35,
+              countryCode: 'CN',
+              ipMasked: '203.0.113.*',
+              lastSeenAt: '2026-08-20T05:00:00Z',
+              locationCount: 2,
+              latestLocationDate: '2026-08-20',
+            },
+            {
+              exists: true,
+              installation: 'a1b2ffffff',
+              deviceKey: dev2Key,
+              mode: 'online',
+              appVersion: '0.7.6',
+              androidApi: 34,
+              countryCode: 'CN',
+              ipMasked: '203.0.113.*',
+              lastSeenAt: '2026-08-19T05:00:00Z',
+              locationCount: 0,
+              latestLocationDate: null,
+            },
+          ],
+        }),
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        query: q,
+        truncated: false,
+        matches: [{
+          exists: true,
+          installation: 'a1b2c3d4e5',
+          deviceKey: dev1Key,
+          mode: 'offline',
+          appVersion: '0.7.7',
+          androidApi: 35,
+          countryCode: 'CN',
+          ipMasked: '203.0.113.*',
+          lastSeenAt: '2026-08-20T05:00:00Z',
+          locationCount: 2,
+          latestLocationDate: '2026-08-20',
+        }],
+      }),
+    };
+  }
+  if (url.startsWith('/admin/api/device/track?')) {
+    const parsed = new URL(url, 'https://call.example.test').searchParams;
+    const inst = parsed.get('installation');
+    const startDate = parsed.get('start_date');
+    const endDate = parsed.get('end_date');
+    if (inst === dev2Key) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          installation: 'a1b2ffffff',
+          deviceKey: dev2Key,
+          device: {
+            exists: true,
+            installation: 'a1b2ffffff',
+            deviceKey: dev2Key,
+            mode: 'online',
+            appVersion: '0.7.6',
+            androidApi: 34,
+            countryCode: 'CN',
+            ipMasked: '203.0.113.*',
+            lastSeenAt: '2026-08-19T05:00:00Z',
+            locationCount: 0,
+            latestLocationDate: null,
+          },
+          startDate,
+          endDate,
+          totalPoints: 0,
+          metrics: { calls: 0, connected: 0, notConnected: 0, unknown: 0, totalDurationSeconds: 0, connectionRate: 0, averageDurationSeconds: 0 },
+          points: [],
+        }),
+      };
+    }
+    if (endDate === '2026-08-20') {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ...sampleTrack,
+          deviceKey: dev1Key,
+          device: {
+            exists: true,
+            installation: 'a1b2c3d4e5',
+            deviceKey: dev1Key,
+            mode: 'offline',
+            appVersion: '0.7.7',
+            androidApi: 35,
+            countryCode: 'CN',
+            ipMasked: '203.0.113.*',
+            lastSeenAt: '2026-08-20T05:00:00Z',
+            locationCount: 2,
+            latestLocationDate: '2026-08-20',
+          },
+        }),
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        installation: 'a1b2c3d4e5',
+        deviceKey: dev1Key,
+        device: {
+          exists: true,
+          installation: 'a1b2c3d4e5',
+          deviceKey: dev1Key,
+          mode: 'offline',
+          appVersion: '0.7.7',
+          androidApi: 35,
+          countryCode: 'CN',
+          ipMasked: '203.0.113.*',
+          lastSeenAt: '2026-08-20T05:00:00Z',
+          locationCount: 2,
+          latestLocationDate: '2026-08-20',
+        },
+        startDate,
+        endDate,
+        totalPoints: 0,
+        metrics: { calls: 0, connected: 0, notConnected: 0, unknown: 0, totalDurationSeconds: 0, connectionRate: 0, averageDurationSeconds: 0 },
+        points: [],
+      }),
+    };
+  }
+  return dashboardFetch(url, options);
+};
+
+// Not-found device shows friendly error
+deviceSearchInput.value = 'deadbeef';
+deviceSearchForm.dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }));
+await new Promise((resolve) => setTimeout(resolve, 0));
+assert.equal(document.querySelector('#map-error').hidden, false);
+assert.match(document.querySelector('#map-error').textContent, /未找到匹配/);
+
+// Multi-match prefix renders dropdown and selecting unlocated candidate shows profile + reason
+deviceSearchInput.value = 'a1b2';
+deviceSearchForm.dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }));
+await new Promise((resolve) => setTimeout(resolve, 0));
+assert.equal(document.querySelector('#map-search-results').hidden, false);
+const options = document.querySelectorAll('#map-search-results .map-search-option');
+assert.equal(options.length, 2);
+options[1].click();
+await new Promise((resolve) => setTimeout(resolve, 0));
+assert.equal(document.querySelector('#map-search-results').hidden, true);
+assert.equal(deviceSearchInput.value, 'a1b2ffffff');
+assert.equal(document.querySelector('#track-device-meta').hidden, false);
+assert.match(document.querySelector('#track-device-meta').textContent, /在线模式/);
+assert.match(document.querySelector('#track-timeline').textContent, /尚未产生定位快照/);
+
+// Clicking recent table installation button loads track and offers historical fallback button
+document.querySelector('#recent .install-locate-btn').click();
+await new Promise((resolve) => setTimeout(resolve, 0));
+assert.equal(deviceSearchInput.value, 'a1b2c3d4e5');
+assert.match(document.querySelector('#track-timeline').textContent, /历史最近定位为 2026-08-20/);
+const histBtn = document.querySelector('#track-timeline .track-history-btn');
+assert.ok(histBtn);
+histBtn.click();
+await new Promise((resolve) => setTimeout(resolve, 0));
+assert.equal(document.querySelectorAll('#track-timeline .track-timeline-item').length, 2);
+assert.equal(document.querySelector('#track-device-meta').hidden, false);
+
+// Clear button exits track view and clears input
+document.querySelector('#map-device-clear').click();
+assert.equal(deviceSearchInput.value, '');
+assert.equal(document.querySelector('#map-track-panel').hidden, true);
 
 console.log('Dashboard DOM rendering passed');

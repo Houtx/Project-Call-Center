@@ -32,6 +32,7 @@ SESSION_SECONDS = 12 * 60 * 60
 ALLOWED_RANGE_DAYS = {7, 30, 90, 365}
 ALLOWED_MAP_RANGE_DAYS = {1, 3, 7, 14, 30, 90, 180, 365}
 TRACK_INSTALLATION_PATTERN = re.compile(r"^[0-9a-fA-F]{10,64}$")
+DEVICE_SEARCH_PATTERN = re.compile(r"^[0-9a-fA-F]{4,64}$")
 IDENTIFIER_PATTERN = re.compile(r"^[0-9a-fA-F-]{16,64}$")
 VERSION_PATTERN = re.compile(r"^[0-9A-Za-z][0-9A-Za-z._+-]{0,31}$")
 LOCALE_PATTERN = re.compile(r"^[A-Za-z]{2,3}(?:[-_][A-Za-z0-9]{2,8}){0,2}$")
@@ -910,54 +911,177 @@ class TelemetryDatabase:
             "items": items,
         }
 
+    @staticmethod
+    def _hash_prefix_bounds(prefix: str) -> tuple[str, str]:
+        return prefix, f"{prefix}~"
+
+    def _device_profile(self, db: sqlite3.Connection, install_hash: str) -> dict[str, Any] | None:
+        install_row = db.execute(
+            """
+            SELECT install_hash, first_seen_at, last_seen_at
+            FROM installations
+            WHERE install_hash = ?
+            """,
+            (install_hash,),
+        ).fetchone()
+        if install_row is None:
+            return None
+        latest_day = db.execute(
+            """
+            SELECT last_seen_at, app_version, android_api, mode, country_code, timezone, ip_masked
+            FROM installation_days
+            WHERE install_hash = ?
+            ORDER BY active_date DESC, last_seen_at DESC
+            LIMIT 1
+            """,
+            (install_hash,),
+        ).fetchone()
+        loc_stats = db.execute(
+            """
+            SELECT COUNT(*) AS location_count
+            FROM installation_locations
+            WHERE install_hash = ?
+            """,
+            (install_hash,),
+        ).fetchone()
+        latest_loc = db.execute(
+            """
+            SELECT location_date, latitude_e7, longitude_e7, accuracy_meters, captured_at
+            FROM installation_locations
+            WHERE install_hash = ?
+            ORDER BY location_date DESC, captured_at DESC
+            LIMIT 1
+            """,
+            (install_hash,),
+        ).fetchone()
+        return {
+            "exists": True,
+            "installation": install_hash[:10],
+            "deviceKey": install_hash,
+            "firstSeenAt": install_row["first_seen_at"],
+            "lastSeenAt": latest_day["last_seen_at"] if latest_day is not None else install_row["last_seen_at"],
+            "appVersion": latest_day["app_version"] if latest_day is not None else None,
+            "androidApi": latest_day["android_api"] if latest_day is not None else None,
+            "mode": latest_day["mode"] if latest_day is not None else None,
+            "countryCode": latest_day["country_code"] if latest_day is not None else None,
+            "timezone": latest_day["timezone"] if latest_day is not None else None,
+            "ipMasked": latest_day["ip_masked"] if latest_day is not None else None,
+            "locationCount": int(loc_stats["location_count"]) if loc_stats is not None else 0,
+            "latestLocationDate": latest_loc["location_date"] if latest_loc is not None else None,
+            "latestCapturedAt": latest_loc["captured_at"] if latest_loc is not None else None,
+            "latestLatitude": latest_loc["latitude_e7"] / 10_000_000 if latest_loc is not None else None,
+            "latestLongitude": latest_loc["longitude_e7"] / 10_000_000 if latest_loc is not None else None,
+            "latestAccuracyMeters": round(latest_loc["accuracy_meters"], 1) if latest_loc is not None else None,
+        }
+
+    def search_devices(self, query: str, limit: int = 10) -> dict[str, Any]:
+        prefix = query.strip().lower()
+        clamped_limit = max(1, min(20, limit))
+        with self.connection() as db:
+            if len(prefix) == 64:
+                rows = db.execute(
+                    """
+                    SELECT install_hash
+                    FROM installations
+                    WHERE install_hash = ?
+                    LIMIT 1
+                    """,
+                    (prefix,),
+                ).fetchall()
+            else:
+                low, high = self._hash_prefix_bounds(prefix)
+                rows = db.execute(
+                    """
+                    SELECT install_hash
+                    FROM installations
+                    WHERE install_hash >= ? AND install_hash < ?
+                    ORDER BY last_seen_at DESC, install_hash ASC
+                    LIMIT ?
+                    """,
+                    (low, high, clamped_limit + 1),
+                ).fetchall()
+            truncated = len(rows) > clamped_limit
+            matches: list[dict[str, Any]] = []
+            for row in rows[:clamped_limit]:
+                profile = self._device_profile(db, row["install_hash"])
+                if profile is not None:
+                    matches.append(profile)
+        return {
+            "query": prefix,
+            "truncated": truncated,
+            "matches": matches,
+        }
+
     def device_track(
         self,
         installation: str,
         start_date: str,
         end_date: str,
     ) -> dict[str, Any]:
+        prefix = installation.strip().lower()
         with self.connection() as db:
-            rows = db.execute(
-                """
-                SELECT
-                    loc.install_hash,
-                    loc.location_date,
-                    loc.latitude_e7,
-                    loc.longitude_e7,
-                    loc.accuracy_meters,
-                    loc.captured_at,
-                    COALESCE(c.calls, 0) AS calls,
-                    COALESCE(c.connected, 0) AS connected,
-                    COALESCE(c.not_connected, 0) AS not_connected,
-                    COALESCE(c.unknown, 0) AS unknown,
-                    COALESCE(c.duration, 0) AS duration
-                FROM installation_locations loc
-                LEFT JOIN (
-                    SELECT install_hash, metric_date,
-                           SUM(call_count) AS calls,
-                           SUM(connected_count) AS connected,
-                           SUM(not_connected_count) AS not_connected,
-                           SUM(unknown_count) AS unknown,
-                           SUM(total_duration_seconds) AS duration
-                    FROM daily_call_metrics
-                    GROUP BY install_hash, metric_date
-                ) c ON c.install_hash = loc.install_hash AND c.metric_date = loc.location_date
-                WHERE loc.install_hash LIKE ? || '%'
-                  AND loc.location_date BETWEEN ? AND ?
-                ORDER BY loc.location_date ASC, loc.captured_at ASC
-                """,
-                (installation, start_date, end_date),
-            ).fetchall()
+            if len(prefix) == 64:
+                resolved_row = db.execute(
+                    "SELECT install_hash FROM installations WHERE install_hash = ? LIMIT 1",
+                    (prefix,),
+                ).fetchone()
+            else:
+                low, high = self._hash_prefix_bounds(prefix)
+                resolved_row = db.execute(
+                    """
+                    SELECT install_hash
+                    FROM installations
+                    WHERE install_hash >= ? AND install_hash < ?
+                    ORDER BY last_seen_at DESC, install_hash ASC
+                    LIMIT 1
+                    """,
+                    (low, high),
+                ).fetchone()
+            resolved_hash = resolved_row["install_hash"] if resolved_row is not None else None
+            profile = self._device_profile(db, resolved_hash) if resolved_hash is not None else None
+            if resolved_hash is not None:
+                rows = db.execute(
+                    """
+                    SELECT
+                        loc.install_hash,
+                        loc.location_date,
+                        loc.latitude_e7,
+                        loc.longitude_e7,
+                        loc.accuracy_meters,
+                        loc.captured_at,
+                        COALESCE(c.calls, 0) AS calls,
+                        COALESCE(c.connected, 0) AS connected,
+                        COALESCE(c.not_connected, 0) AS not_connected,
+                        COALESCE(c.unknown, 0) AS unknown,
+                        COALESCE(c.duration, 0) AS duration
+                    FROM installation_locations loc
+                    LEFT JOIN (
+                        SELECT install_hash, metric_date,
+                               SUM(call_count) AS calls,
+                               SUM(connected_count) AS connected,
+                               SUM(not_connected_count) AS not_connected,
+                               SUM(unknown_count) AS unknown,
+                               SUM(total_duration_seconds) AS duration
+                        FROM daily_call_metrics
+                        WHERE install_hash = ?
+                        GROUP BY install_hash, metric_date
+                    ) c ON c.install_hash = loc.install_hash AND c.metric_date = loc.location_date
+                    WHERE loc.install_hash = ?
+                      AND loc.location_date BETWEEN ? AND ?
+                    ORDER BY loc.location_date ASC, loc.captured_at ASC
+                    """,
+                    (resolved_hash, resolved_hash, start_date, end_date),
+                ).fetchall()
+            else:
+                rows = []
         points = []
         total_calls = 0
         total_connected = 0
         total_not_connected = 0
         total_unknown = 0
         total_duration = 0
-        install_prefix = installation[:10]
+        install_prefix = resolved_hash[:10] if resolved_hash else prefix[:10]
         for row in rows:
-            if not install_prefix and row["install_hash"]:
-                install_prefix = row["install_hash"][:10]
             calls = int(row["calls"] or 0)
             connected = int(row["connected"] or 0)
             not_connected = int(row["not_connected"] or 0)
@@ -986,6 +1110,14 @@ class TelemetryDatabase:
         overall_denom = total_connected + total_not_connected
         return {
             "installation": install_prefix,
+            "deviceKey": resolved_hash,
+            "device": profile or {
+                "exists": False,
+                "installation": install_prefix,
+                "deviceKey": None,
+                "locationCount": 0,
+                "latestLocationDate": None,
+            },
             "startDate": start_date,
             "endDate": end_date,
             "totalPoints": len(points),
@@ -1080,8 +1212,9 @@ class TelemetryDatabase:
                 dimensions[name] = [dict(row) for row in rows]
             recent = db.execute(
                 """
-                SELECT substr(install_hash, 1, 10) AS installation, last_seen_at, app_version,
-                       android_api, mode, locale, timezone, country_code, ip_masked
+                SELECT substr(install_hash, 1, 10) AS installation, install_hash AS device_key,
+                       last_seen_at, app_version, android_api, mode, locale, timezone,
+                       country_code, ip_masked
                 FROM installation_days WHERE active_date >= ?
                 ORDER BY last_seen_at DESC LIMIT 100
                 """,
@@ -1347,6 +1480,26 @@ class TelemetryHandler(BaseHTTPRequestHandler):
                 HTTPStatus.OK,
                 self.app.database.map_data(map_arg, zoom, (west, south, east, north), map_end_arg),
             )
+            return
+        if path.path == "/admin/api/device/search":
+            if self.require_session() is None:
+                return
+            query = urllib.parse.parse_qs(path.query)
+            raw_q = query.get("q", [""])[0].strip().lower()
+            if not DEVICE_SEARCH_PATTERN.fullmatch(raw_q):
+                self.json_response(
+                    HTTPStatus.BAD_REQUEST,
+                    {"message": "请输入 4 至 64 位十六进制安装标识编码"},
+                )
+                return
+            try:
+                limit = int(query.get("limit", ["10"])[0])
+                if not 1 <= limit <= 20:
+                    raise ValueError
+            except ValueError:
+                self.json_response(HTTPStatus.BAD_REQUEST, {"message": "查询条数参数无效"})
+                return
+            self.json_response(HTTPStatus.OK, self.app.database.search_devices(raw_q, limit))
             return
         if path.path == "/admin/api/device/track":
             if self.require_session() is None:

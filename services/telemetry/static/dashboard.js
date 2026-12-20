@@ -255,7 +255,17 @@ function renderRecent(rows) {
     values.forEach((value, index) => {
       const td = document.createElement('td');
       td.title = value;
-      if (index === 2) {
+      if (index === 1) {
+        const locateBtn = document.createElement('button');
+        locateBtn.type = 'button';
+        locateBtn.className = 'install-locate-btn';
+        locateBtn.textContent = value;
+        locateBtn.title = `在地图上查询设备 ${value} 的定位信息`;
+        locateBtn.addEventListener('click', () => {
+          locateDeviceFromTable(row.device_key || row.installation, row.installation);
+        });
+        td.append(locateBtn);
+      } else if (index === 2) {
         const tag = document.createElement('span');
         tag.className = `mode-tag ${row.mode === 'offline' ? 'offline' : 'online'}`;
         tag.textContent = value;
@@ -439,7 +449,8 @@ function createMapPopup(item) {
       trackBtn.textContent = '📍 查看此设备打卡轨迹';
       trackBtn.addEventListener('click', () => {
         if (distributionMap) distributionMap.closePopup();
-        showDeviceTrack(device.deviceKey || device.installation);
+        setDeviceSearchInput(device.installation);
+        showDeviceTrack(device.deviceKey || device.installation, null, getMapDateParams());
       });
       popup.append(trackBtn);
     } else {
@@ -456,7 +467,8 @@ function createMapPopup(item) {
         itemTrackBtn.textContent = `查看设备 ${device.installation} 轨迹`;
         itemTrackBtn.addEventListener('click', () => {
           if (distributionMap) distributionMap.closePopup();
-          showDeviceTrack(device.deviceKey || device.installation);
+          setDeviceSearchInput(device.installation);
+          showDeviceTrack(device.deviceKey || device.installation, null, getMapDateParams());
         });
         entry.append(info, itemTrackBtn);
         list.append(entry);
@@ -571,10 +583,13 @@ function getMapDateParams() {
   return { startDate: formatIsoDate(start), endDate: todayStr, label: `近 ${days} 天`, days, mode };
 }
 
+const deviceSearchPattern = /^[0-9a-f]{4,64}$/;
 let activeTrackInstallation = null;
 let activeTrackDays = '30';
+let activeTrackLabel = '';
 let trackLayer = null;
-let isTrackLoading = false;
+let trackRequestController = null;
+let deviceSearchController = null;
 
 function normalizedMapBounds() {
   const bounds = distributionMap.getBounds();
@@ -654,28 +669,180 @@ function calculateTrackDisplayCoordinates(points) {
   return displayCoords;
 }
 
-async function showDeviceTrack(installation, overrideDays = null) {
-  if (isTrackLoading) return;
+function setDeviceSearchInput(value) {
+  const input = byId('map-device-search');
+  const clearBtn = byId('map-device-clear');
+  if (input) input.value = value || '';
+  if (clearBtn) clearBtn.hidden = !(value && String(value).trim());
+}
+
+function hideDeviceSearchResults() {
+  const box = byId('map-search-results');
+  if (box) {
+    box.hidden = true;
+    box.replaceChildren();
+  }
+}
+
+function computeHistoricalWindow(latestLocationDate) {
+  const end = new Date(`${latestLocationDate}T00:00:00Z`);
+  if (Number.isNaN(end.getTime())) return null;
+  const start = new Date(end);
+  start.setUTCDate(start.getUTCDate() - 29);
+  const floor = new Date();
+  floor.setUTCHours(0, 0, 0, 0);
+  floor.setUTCDate(floor.getUTCDate() - 395);
+  let effectiveStart = start < floor ? floor : start;
+  if (effectiveStart > end) effectiveStart = end;
+  const startStr = effectiveStart.toISOString().slice(0, 10);
+  const endStr = latestLocationDate;
+  return { startDate: startStr, endDate: endStr, label: `${startStr} 至 ${endStr}（历史定位）` };
+}
+
+function renderDeviceSearchResults(matches, truncated) {
+  const box = byId('map-search-results');
+  if (!box) return;
+  const nodes = [];
+  const head = document.createElement('div');
+  head.className = 'map-search-results-head';
+  head.textContent = truncated
+    ? `匹配到超过 ${matches.length} 台设备，已显示最近活跃的前 ${matches.length} 台，请选择或输入更多位编码`
+    : `匹配到 ${matches.length} 台设备，点击选择定位`;
+  nodes.push(head);
+  matches.forEach((item) => {
+    const option = document.createElement('button');
+    option.type = 'button';
+    option.className = 'map-search-option';
+    option.setAttribute('role', 'option');
+    const top = document.createElement('div');
+    top.className = 'map-search-option-top';
+    const idEl = document.createElement('span');
+    idEl.className = 'map-search-option-id';
+    idEl.textContent = item.installation;
+    const locEl = document.createElement('span');
+    locEl.className = `map-search-option-loc${item.latestLocationDate ? '' : ' is-empty'}`;
+    locEl.textContent = item.latestLocationDate
+      ? `最近定位 ${item.latestLocationDate}`
+      : '暂无定位';
+    top.append(idEl, locEl);
+
+    const metaParts = [];
+    if (item.mode) metaParts.push(item.mode === 'offline' ? '离线' : '在线');
+    if (item.appVersion) metaParts.push(`v${item.appVersion}`);
+    if (item.lastSeenAt) metaParts.push(`活跃 ${dateTime.format(new Date(item.lastSeenAt))}`);
+    const metaEl = document.createElement('div');
+    metaEl.className = 'map-search-option-meta';
+    metaEl.textContent = metaParts.join(' · ') || '已登记安装';
+    option.append(top, metaEl);
+
+    option.addEventListener('click', () => {
+      hideDeviceSearchResults();
+      setDeviceSearchInput(item.installation);
+      showDeviceTrack(item.deviceKey || item.installation, null, getMapDateParams());
+    });
+    nodes.push(option);
+  });
+  box.replaceChildren(...nodes);
+  box.hidden = false;
+}
+
+async function searchDeviceOnMap(rawQuery) {
+  const query = String(rawQuery || '').trim().toLowerCase();
+  hideDeviceSearchResults();
+  if (!query) {
+    byId('map-error').hidden = true;
+    if (activeTrackInstallation) exitDeviceTrack();
+    return;
+  }
+  if (!deviceSearchPattern.test(query)) {
+    byId('map-error').textContent = '请输入 4 至 64 位十六进制安装标识编码（仅含 0-9、a-f）';
+    byId('map-error').hidden = false;
+    return;
+  }
+  if (deviceSearchController) deviceSearchController.abort();
+  deviceSearchController = typeof AbortController === 'function' ? new AbortController() : null;
+  byId('map-error').hidden = true;
+  byId('map-status').textContent = `正在检索设备 ${query.slice(0, 10)}...`;
+  const options = { credentials: 'same-origin', cache: 'no-store' };
+  if (deviceSearchController) options.signal = deviceSearchController.signal;
+  try {
+    const params = new URLSearchParams({ q: query, limit: '10' });
+    const response = await fetch(`/admin/api/device/search?${params}`, options);
+    if (response.status === 401) { location.href = '/login'; return; }
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(result.message || `HTTP ${response.status}`);
+    const matches = Array.isArray(result.matches) ? result.matches : [];
+    if (matches.length === 0) {
+      byId('map-error').textContent = `未找到匹配“${query}”的安装设备，请检查编码是否正确或是否超过保留期`;
+      byId('map-error').hidden = false;
+      byId('map-status').textContent = `未找到设备 ${query.slice(0, 10)}`;
+      return;
+    }
+    if (matches.length === 1) {
+      const target = matches[0];
+      setDeviceSearchInput(target.installation);
+      await showDeviceTrack(target.deviceKey || target.installation, null, getMapDateParams());
+      return;
+    }
+    renderDeviceSearchResults(matches, Boolean(result.truncated));
+    byId('map-status').textContent = `匹配到 ${matches.length}${result.truncated ? '+' : ''} 台设备，请在下拉列表中选择`;
+  } catch (error) {
+    if (error.name === 'AbortError') return;
+    byId('map-error').textContent = `设备查询失败：${error.message}`;
+    byId('map-error').hidden = false;
+    byId('map-status').textContent = '设备查询不可用';
+  }
+}
+
+function locateDeviceFromTable(deviceKey, displayInstallation) {
+  hideDeviceSearchResults();
+  setDeviceSearchInput(displayInstallation);
+  const mapSection = byId('map-section');
+  if (mapSection && typeof mapSection.scrollIntoView === 'function') {
+    mapSection.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+  showDeviceTrack(deviceKey || displayInstallation, null, getMapDateParams());
+}
+
+async function showDeviceTrack(installation, overrideDays = null, customDateRange = null) {
+  if (trackRequestController) trackRequestController.abort();
+  trackRequestController = typeof AbortController === 'function' ? new AbortController() : null;
   activeTrackInstallation = installation;
+
+  let startDateStr;
+  let endDateStr;
   if (overrideDays) {
     activeTrackDays = String(overrideDays);
+    const now = new Date();
+    endDateStr = formatIsoDate(now);
+    const daysNum = Number(activeTrackDays) || 30;
+    const start = new Date(now);
+    start.setDate(start.getDate() - (daysNum - 1));
+    startDateStr = formatIsoDate(start);
+    activeTrackLabel = `近 ${activeTrackDays} 天`;
+  } else if (customDateRange && customDateRange.startDate && customDateRange.endDate) {
+    startDateStr = customDateRange.startDate;
+    endDateStr = customDateRange.endDate;
+    const mode = customDateRange.mode;
+    activeTrackDays = (mode === '7' || mode === '30' || mode === '90') ? mode : '';
+    activeTrackLabel = customDateRange.label || `${startDateStr} 至 ${endDateStr}`;
   } else {
-    const currentMode = byId('map-range') ? byId('map-range').value : '30';
-    if (currentMode === '7' || currentMode === '30' || currentMode === '90') {
-      activeTrackDays = currentMode;
-    } else {
-      activeTrackDays = '30';
-    }
+    const currentDateParams = getMapDateParams();
+    startDateStr = currentDateParams.startDate;
+    endDateStr = currentDateParams.endDate;
+    activeTrackDays = (currentDateParams.mode === '7' || currentDateParams.mode === '30' || currentDateParams.mode === '90')
+      ? currentDateParams.mode
+      : '';
+    activeTrackLabel = currentDateParams.label || `${startDateStr} 至 ${endDateStr}`;
   }
 
   const pills = document.querySelectorAll('#track-range-pills .track-pill');
   pills.forEach((btn) => {
-    btn.classList.toggle('active', btn.dataset.days === activeTrackDays);
+    btn.classList.toggle('active', activeTrackDays !== '' && btn.dataset.days === activeTrackDays);
   });
 
-  isTrackLoading = true;
   byId('map-error').hidden = true;
-  byId('map-status').textContent = `正在读取设备 ${installation.slice(0, 10)} 轨迹...`;
+  byId('map-status').textContent = `正在读取设备 ${installation.slice(0, 10)} 定位与轨迹...`;
 
   const trackPanel = byId('map-track-panel');
   if (trackPanel) {
@@ -686,33 +853,61 @@ async function showDeviceTrack(installation, overrideDays = null) {
   if (timelineEl) timelineEl.replaceChildren();
   const summaryEl = byId('track-summary');
   if (summaryEl) summaryEl.replaceChildren();
-
-  const now = new Date();
-  const todayStr = formatIsoDate(now);
-  const daysNum = Number(activeTrackDays) || 30;
-  const start = new Date(now);
-  start.setDate(start.getDate() - (daysNum - 1));
-  const startDateStr = formatIsoDate(start);
+  const metaEl = byId('track-device-meta');
+  if (metaEl) {
+    metaEl.hidden = true;
+    metaEl.replaceChildren();
+  }
 
   const params = new URLSearchParams({
     installation,
     start_date: startDateStr,
-    end_date: todayStr,
+    end_date: endDateStr,
   });
   const options = { credentials: 'same-origin', cache: 'no-store' };
+  if (trackRequestController) options.signal = trackRequestController.signal;
   try {
     const response = await fetch(`/admin/api/device/track?${params}`, options);
     if (response.status === 401) { location.href = '/login'; return; }
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    const trackData = await response.json();
+    const trackData = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(trackData.message || `HTTP ${response.status}`);
+    if (trackData.deviceKey) activeTrackInstallation = trackData.deviceKey;
     renderDeviceTrack(trackData);
   } catch (error) {
+    if (error.name === 'AbortError') return;
     byId('map-error').textContent = `轨迹加载失败：${error.message}`;
     byId('map-error').hidden = false;
     byId('map-status').textContent = '轨迹数据不可用';
-  } finally {
-    isTrackLoading = false;
   }
+}
+
+function renderTrackDeviceMeta(device) {
+  const metaEl = byId('track-device-meta');
+  if (!metaEl) return;
+  if (!device || !device.exists) {
+    metaEl.hidden = true;
+    metaEl.replaceChildren();
+    return;
+  }
+  const chips = [];
+  if (device.mode) chips.push(device.mode === 'offline' ? '离线模式' : '在线模式');
+  if (device.appVersion) chips.push(`v${device.appVersion}`);
+  if (device.androidApi) chips.push(`API ${device.androidApi}`);
+  if (device.countryCode) chips.push(countryNames[device.countryCode] || device.countryCode);
+  if (device.ipMasked) chips.push(`IP ${device.ipMasked}`);
+  if (device.lastSeenAt) chips.push(`活跃 ${dateTime.format(new Date(device.lastSeenAt))}`);
+  if (!chips.length) {
+    metaEl.hidden = true;
+    metaEl.replaceChildren();
+    return;
+  }
+  metaEl.replaceChildren(...chips.map((text) => {
+    const chip = document.createElement('span');
+    chip.className = 'track-meta-chip';
+    chip.textContent = text;
+    return chip;
+  }));
+  metaEl.hidden = false;
 }
 
 function renderDeviceTrack(trackData) {
@@ -732,7 +927,12 @@ function renderDeviceTrack(trackData) {
   }
 
   byId('track-title').textContent = `设备 ${trackData.installation} 轨迹`;
-  byId('track-range-text').textContent = `${trackData.startDate} 至 ${trackData.endDate} · 近 ${activeTrackDays} 天`;
+  const rangeSuffix = activeTrackLabel || (activeTrackDays ? `近 ${activeTrackDays} 天` : '');
+  byId('track-range-text').textContent = rangeSuffix && !rangeSuffix.includes(trackData.startDate)
+    ? `${trackData.startDate} 至 ${trackData.endDate} · ${rangeSuffix}`
+    : `${trackData.startDate} 至 ${trackData.endDate}`;
+
+  renderTrackDeviceMeta(trackData.device);
 
   const summaryEl = byId('track-summary');
   if (summaryEl) {
@@ -759,12 +959,36 @@ function renderDeviceTrack(trackData) {
   const timelineEl = byId('track-timeline');
   if (timelineEl) {
     if (trackData.points.length === 0) {
+      const emptyBox = document.createElement('div');
+      emptyBox.className = 'track-empty-box';
       const emptyP = document.createElement('p');
-      emptyP.className = 'muted';
-      emptyP.style.textAlign = 'center';
-      emptyP.style.padding = '18px 0';
-      emptyP.textContent = '该设备在所选时间范围内无打卡记录';
-      timelineEl.replaceChildren(emptyP);
+      emptyP.className = 'track-empty-text';
+      const device = trackData.device;
+      if (device && device.exists === false) {
+        emptyP.textContent = `未找到标识为 ${trackData.installation} 的安装记录。`;
+        emptyBox.append(emptyP);
+      } else if (device && device.latestLocationDate) {
+        emptyP.textContent = `该设备在所选时段无定位打卡记录；历史最近定位为 ${device.latestLocationDate}（共 ${number.format(device.locationCount || 0)} 天记录）。`;
+        emptyBox.append(emptyP);
+        const histWindow = computeHistoricalWindow(device.latestLocationDate);
+        if (histWindow) {
+          const histBtn = document.createElement('button');
+          histBtn.type = 'button';
+          histBtn.className = 'track-history-btn';
+          histBtn.textContent = `查看历史定位（截至 ${device.latestLocationDate}）`;
+          histBtn.addEventListener('click', () => {
+            showDeviceTrack(trackData.deviceKey || activeTrackInstallation || trackData.installation, null, histWindow);
+          });
+          emptyBox.append(histBtn);
+        }
+      } else if (device && device.exists) {
+        emptyP.textContent = '该设备已活跃上报，但尚未产生定位快照（可能未授予位置权限、使用旧版 APP 或尚未发起外呼）。';
+        emptyBox.append(emptyP);
+      } else {
+        emptyP.textContent = '该设备在所选时间范围内无打卡记录';
+        emptyBox.append(emptyP);
+      }
+      timelineEl.replaceChildren(emptyBox);
     } else {
       const itemNodes = trackData.points.map((pt, index) => {
         const seq = index + 1;
@@ -853,7 +1077,8 @@ function renderDeviceTrack(trackData) {
     });
 
     if (displayCoords.length === 1) {
-      distributionMap.setView(displayCoords[0], Math.max(distributionMap.getZoom(), 13));
+      distributionMap.setView(displayCoords[0], Math.max(distributionMap.getZoom(), 14));
+      markers[0].openPopup();
     } else {
       distributionMap.fitBounds(displayCoords, { padding: [50, 50], maxZoom: 15 });
     }
@@ -861,17 +1086,29 @@ function renderDeviceTrack(trackData) {
 
   if (trackData.points.length > 0) {
     byId('map-status').textContent = `轨迹模式：设备 ${trackData.installation}（共 ${trackData.totalPoints} 个打卡点）`;
+  } else if (trackData.device && trackData.device.exists === false) {
+    byId('map-status').textContent = `未找到设备 ${trackData.installation}`;
   } else {
     byId('map-status').textContent = `设备 ${trackData.installation} 在所选时段内无打卡记录`;
   }
 }
 
 function exitDeviceTrack() {
+  if (trackRequestController) trackRequestController.abort();
   activeTrackInstallation = null;
+  activeTrackLabel = '';
+  hideDeviceSearchResults();
+  setDeviceSearchInput('');
+  byId('map-error').hidden = true;
   const trackPanel = byId('map-track-panel');
   if (trackPanel) {
     trackPanel.hidden = true;
     trackPanel.style.display = 'none';
+  }
+  const metaEl = byId('track-device-meta');
+  if (metaEl) {
+    metaEl.hidden = true;
+    metaEl.replaceChildren();
   }
   const timelineEl = byId('track-timeline');
   if (timelineEl) timelineEl.replaceChildren();
@@ -901,6 +1138,51 @@ function initTrackPanelEvents() {
     globalThis.L.DomEvent.disableClickPropagation(trackPanel);
     globalThis.L.DomEvent.disableScrollPropagation(trackPanel);
   }
+}
+
+function refreshMapOrTrack() {
+  if (activeTrackInstallation) {
+    showDeviceTrack(activeTrackInstallation, null, getMapDateParams());
+  } else {
+    scheduleMapLoad();
+  }
+}
+
+function initDeviceSearchEvents() {
+  const form = byId('map-device-search-form');
+  const input = byId('map-device-search');
+  const clearBtn = byId('map-device-clear');
+  if (form && input) {
+    form.addEventListener('submit', (event) => {
+      event.preventDefault();
+      searchDeviceOnMap(input.value);
+    });
+    input.addEventListener('input', () => {
+      const hasValue = Boolean(input.value.trim());
+      if (clearBtn) clearBtn.hidden = !hasValue;
+      hideDeviceSearchResults();
+      if (!hasValue && activeTrackInstallation) exitDeviceTrack();
+    });
+    input.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape') hideDeviceSearchResults();
+    });
+  }
+  if (clearBtn) {
+    clearBtn.addEventListener('click', () => {
+      hideDeviceSearchResults();
+      setDeviceSearchInput('');
+      byId('map-error').hidden = true;
+      if (activeTrackInstallation) {
+        exitDeviceTrack();
+      } else if (input) {
+        input.focus();
+      }
+    });
+  }
+  document.addEventListener('click', (event) => {
+    const formEl = byId('map-device-search-form');
+    if (formEl && !formEl.contains(event.target)) hideDeviceSearchResults();
+  });
 }
 
 function onMapRangeChange() {
@@ -934,7 +1216,7 @@ function onMapRangeChange() {
       customBox.hidden = true;
     }
   }
-  scheduleMapLoad();
+  refreshMapOrTrack();
 }
 
 function initDistributionMap() {
@@ -1356,13 +1638,18 @@ byId('range').addEventListener('change', () => {
 });
 byId('refresh').addEventListener('click', () => {
   load();
-  loadMap();
+  if (activeTrackInstallation) {
+    showDeviceTrack(activeTrackInstallation, null, getMapDateParams());
+  } else {
+    loadMap();
+  }
 });
 byId('map-metric').addEventListener('change', renderMap);
 if (byId('map-range')) byId('map-range').addEventListener('change', onMapRangeChange);
-if (byId('map-single-date')) byId('map-single-date').addEventListener('change', scheduleMapLoad);
-if (byId('map-date-apply')) byId('map-date-apply').addEventListener('click', scheduleMapLoad);
+if (byId('map-single-date')) byId('map-single-date').addEventListener('change', refreshMapOrTrack);
+if (byId('map-date-apply')) byId('map-date-apply').addEventListener('click', refreshMapOrTrack);
 if (byId('track-exit-btn')) byId('track-exit-btn').addEventListener('click', exitDeviceTrack);
+initDeviceSearchEvents();
 initTrackPanelEvents();
 initDistributionMap();
 load();
