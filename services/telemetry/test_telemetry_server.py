@@ -2,25 +2,128 @@ from __future__ import annotations
 
 import datetime as dt
 import http.client
+import ipaddress
 import json
 import re
 import sqlite3
+import struct
 import tempfile
 import threading
 import unittest
 import urllib.parse
 from pathlib import Path
 
+from city_geo import CityGeoResolver, format_china_city_region
+from ip_geo import (
+    XDB_HEADER_LENGTH,
+    XDB_VECTOR_INDEX_LENGTH,
+    IpGeoResolver,
+    XdbSearcher,
+    parse_ip2region_text,
+)
 from telemetry_server import (
     Config,
     TelemetryDatabase,
     TelemetryServer,
     encode_password,
+    ipv6_prefix,
     masked_ip,
+    regions_match,
+    select_preferred_ip,
     validate_payload,
     validate_announcement,
     verify_password,
 )
+
+
+def build_synthetic_prefectures(path: Path) -> None:
+    """Build a minimal China prefectures GeoJSON for unit tests."""
+    def box_feature(code: str, name: str, w: float, s: float, e: float, n: float) -> dict:
+        return {
+            "type": "Feature",
+            "properties": {"区划码": code, "地名": name, "id": code, "name": name},
+            "geometry": {
+                "type": "Polygon",
+                "coordinates": [[[w, s], [e, s], [e, n], [w, n], [w, s]]],
+            },
+        }
+
+    xuzhou = {
+        "type": "Feature",
+        "properties": {"区划码": "320300", "地名": "徐州市", "id": "320300", "name": "Xuzhou"},
+        "geometry": {
+            "type": "Polygon",
+            "coordinates": [
+                [[116.3, 34.0], [118.0, 34.0], [118.0, 35.0], [116.3, 35.0], [116.3, 34.0]],
+                [[116.9, 34.4], [117.1, 34.4], [117.1, 34.5], [116.9, 34.5], [116.9, 34.4]],
+            ],
+        },
+    }
+    collection = {
+        "type": "FeatureCollection",
+        "features": [
+            xuzhou,
+            box_feature("320100", "南京市", 118.3, 31.2, 119.3, 32.6),
+            box_feature("310000", "上海市", 120.8, 30.6, 122.0, 31.9),
+            box_feature("110000", "北京市", 115.4, 39.4, 117.5, 41.1),
+            box_feature("150200", "包头市", 109.5, 40.4, 110.5, 41.2),
+        ],
+    }
+    path.write_text(json.dumps(collection, ensure_ascii=False), encoding="utf-8")
+
+
+def build_synthetic_xdb(path: Path, ip_version: int, entries: list[tuple[str, str]]) -> None:
+    """Build a minimal valid ip2region v3 .xdb file for unit tests."""
+    vector_index = bytearray(XDB_VECTOR_INDEX_LENGTH)
+    data_section = bytearray()
+    data_base = XDB_HEADER_LENGTH + XDB_VECTOR_INDEX_LENGTH
+    data_offsets: dict[str, tuple[int, int]] = {}
+
+    parsed_entries = []
+    for cidr, region_text in entries:
+        network = ipaddress.ip_network(cidr, strict=False)
+        if region_text not in data_offsets:
+            encoded = region_text.encode("utf-8")
+            ptr = data_base + len(data_section)
+            data_section.extend(encoded)
+            data_offsets[region_text] = (len(encoded), ptr)
+        parsed_entries.append((network, data_offsets[region_text]))
+
+    parsed_entries.sort(key=lambda item: (item[0].network_address.packed, item[0].broadcast_address.packed))
+    index_size = 14 if ip_version == 4 else 38
+    start_index_ptr = data_base + len(data_section)
+    index_section = bytearray()
+    buckets: dict[tuple[int, int], list[int]] = {}
+
+    for idx, (network, (data_len, data_ptr)) in enumerate(parsed_entries):
+        entry_offset = start_index_ptr + idx * index_size
+        start_bytes = network.network_address.packed
+        end_bytes = network.broadcast_address.packed
+        if ip_version == 4:
+            index_section.extend(
+                struct.pack(
+                    "<IIHI",
+                    int(network.network_address),
+                    int(network.broadcast_address),
+                    data_len,
+                    data_ptr,
+                )
+            )
+        else:
+            index_section.extend(start_bytes)
+            index_section.extend(end_bytes)
+            index_section.extend(struct.pack("<HI", data_len, data_ptr))
+        key = (start_bytes[0], start_bytes[1])
+        buckets.setdefault(key, []).append(entry_offset)
+
+    for (b0, b1), offsets in buckets.items():
+        slot = (b0 * 256 + b1) * 8
+        struct.pack_into("<II", vector_index, slot, offsets[0], offsets[-1])
+
+    end_index_ptr = start_index_ptr + max(0, len(index_section) - index_size)
+    header = bytearray(XDB_HEADER_LENGTH)
+    struct.pack_into("<HHIIIHH", header, 0, 3, 1, 0, start_index_ptr, end_index_ptr, ip_version, 4)
+    path.write_bytes(bytes(header) + bytes(vector_index) + bytes(data_section) + bytes(index_section))
 
 
 def payload(identifier: str = "8d21d0ef-23ae-4df0-a090-6b7d44d4a111") -> dict:
@@ -236,6 +339,9 @@ class TelemetryServerTest(unittest.TestCase):
             self.assertEqual(1, dashboard["metrics"]["observedInstallations"])
             self.assertEqual(4, dashboard["metrics"]["callCount"])
             self.assertEqual("203.0.113.*", dashboard["recent"][0]["ip_masked"])
+            self.assertEqual("203.0.113.89", dashboard["recent"][0]["ip_address"])
+            self.assertEqual("未知", dashboard["recent"][0]["ip_region"])
+            self.assertEqual("未知", dashboard["recent"][0]["ip_isp"])
             self.assertNotIn(report["anonymousId"], str(dashboard))
             map_devices = database.map_data(30, 14, (120, 30, 123, 33))
             self.assertEqual("devices", map_devices["mode"])
@@ -651,6 +757,484 @@ class TelemetryServerTest(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
                 thread.join(timeout=5)
+
+    def test_parse_ip2region_text_formats(self) -> None:
+        self.assertEqual(("江苏省 宿迁市", "中国电信"), parse_ip2region_text("中国|江苏省|宿迁市|中国电信|CN"))
+        self.assertEqual(("上海市", "中国联通"), parse_ip2region_text("中国|上海市|上海市|中国联通|CN"))
+        self.assertEqual(("北京市", "中国移动"), parse_ip2region_text("中国|北京|北京市|中国移动|CN"))
+        self.assertEqual(("吉林省 吉林市", "中国电信"), parse_ip2region_text("中国|吉林省|吉林市|中国电信|CN"))
+        self.assertEqual(("Australia Victoria Melbourne", "未知"), parse_ip2region_text("Australia|Victoria|Melbourne|0|AU"))
+        self.assertEqual(("内网/保留", "未知"), parse_ip2region_text("Reserved|Reserved|Reserved|0|0"))
+        self.assertEqual(("内网/保留", "内网"), parse_ip2region_text("0|0|0|内网IP|内网IP"))
+        self.assertEqual(("福建省 福州市", "电信"), parse_ip2region_text("中国|0|福建省|福州市|电信"))
+        self.assertEqual(("未知", "未知"), parse_ip2region_text(""))
+
+    def test_xdb_searcher_and_resolver_v4_v6_and_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            v4_db = Path(directory) / "v4.xdb"
+            v6_db = Path(directory) / "v6.xdb"
+            build_synthetic_xdb(
+                v4_db,
+                4,
+                [
+                    ("203.0.113.0/24", "中国|江苏省|宿迁市|中国电信|CN"),
+                    ("198.51.100.0/24", "中国|广东省|深圳市|中国移动|CN"),
+                ],
+            )
+            build_synthetic_xdb(
+                v6_db,
+                6,
+                [
+                    ("240e:3a4:3585::/48", "中国|江苏省|宿迁市|中国电信|CN"),
+                    ("2409:8925:3469::/48", "中国|安徽省|合肥市|中国移动|CN"),
+                ],
+            )
+
+            with XdbSearcher(v4_db, 4) as searcher:
+                self.assertEqual("中国|江苏省|宿迁市|中国电信|CN", searcher.search(ipaddress.ip_address("203.0.113.89")))
+            with XdbSearcher(v6_db, 6) as searcher:
+                self.assertEqual("中国|安徽省|合肥市|中国移动|CN", searcher.search(ipaddress.ip_address("2409:8925:3469:d3::1")))
+
+            resolver = IpGeoResolver(v4_db, v6_db)
+            try:
+                self.assertTrue(resolver.available)
+                self.assertEqual(("江苏省 宿迁市", "中国电信"), resolver.lookup("203.0.113.89"))
+                self.assertEqual(("广东省 深圳市", "中国移动"), resolver.lookup("198.51.100.*"))
+                self.assertEqual(("江苏省 宿迁市", "中国电信"), resolver.lookup("240e:3a4:3585:7642::1"))
+                self.assertEqual(("安徽省 合肥市", "中国移动"), resolver.lookup("2409:8925:3469::/48"))
+                self.assertEqual(("内网/保留", "内网"), resolver.lookup("127.0.0.1"))
+                self.assertEqual(("内网/保留", "内网"), resolver.lookup("10.3.0.8"))
+                self.assertEqual(("未知", "未知"), resolver.lookup("not-an-ip"))
+            finally:
+                resolver.close()
+
+            missing = IpGeoResolver(Path(directory) / "missing_v4.xdb", Path(directory) / "missing_v6.xdb")
+            self.assertFalse(missing.available)
+            self.assertEqual(("未知", "未知"), missing.lookup("203.0.113.89"))
+            self.assertEqual(("内网/保留", "内网"), missing.lookup("192.168.1.1"))
+
+    def test_select_preferred_ip_prefers_public_ipv4_and_unwraps_mapped(self) -> None:
+        self.assertEqual("203.0.113.89", select_preferred_ip(["::ffff:203.0.113.89"]))
+        self.assertEqual(
+            "203.0.113.89",
+            select_preferred_ip(["240e:3a4:3585::1, 10.0.0.5, 203.0.113.89"]),
+        )
+        self.assertEqual(
+            "240e:3a4:3585::1",
+            select_preferred_ip(["240.0.0.1", "240e:3a4:3585::1"]),
+        )
+        self.assertEqual("203.0.113.10", select_preferred_ip(["invalid"], fallback="203.0.113.10"))
+        self.assertEqual("unknown", select_preferred_ip(["invalid"], fallback="bad"))
+
+    def test_same_day_ipv4_priority_and_migration_backfill(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            db_path = Path(directory) / "legacy.sqlite3"
+            v4_db = Path(directory) / "v4.xdb"
+            v6_db = Path(directory) / "v6.xdb"
+            build_synthetic_xdb(
+                v4_db,
+                4,
+                [
+                    ("203.0.113.0/24", "中国|江苏省|宿迁市|中国电信|CN"),
+                    ("198.51.100.0/24", "中国|广东省|深圳市|中国移动|CN"),
+                ],
+            )
+            build_synthetic_xdb(
+                v6_db,
+                6,
+                [
+                    ("240e:3a4:3585::/48", "中国|江苏省|徐州市|中国电信|CN"),
+                    ("2409:8925:3469::/48", "中国|安徽省|合肥市|中国移动|CN"),
+                ],
+            )
+
+            yesterday = (dt.datetime.now(dt.timezone.utc).date() - dt.timedelta(days=1)).isoformat()
+            with sqlite3.connect(db_path) as legacy:
+                legacy.executescript(
+                    """
+                    CREATE TABLE installation_days (
+                        install_hash TEXT NOT NULL,
+                        active_date TEXT NOT NULL,
+                        first_seen_at TEXT NOT NULL,
+                        last_seen_at TEXT NOT NULL,
+                        app_version TEXT NOT NULL,
+                        android_api INTEGER NOT NULL,
+                        mode TEXT NOT NULL,
+                        locale TEXT NOT NULL,
+                        timezone TEXT NOT NULL,
+                        country_code TEXT NOT NULL,
+                        ip_hash TEXT NOT NULL,
+                        ip_masked TEXT NOT NULL,
+                        PRIMARY KEY (install_hash, active_date)
+                    );
+                    """
+                )
+                legacy.execute(
+                    """
+                    INSERT INTO installation_days (
+                        install_hash, active_date, first_seen_at, last_seen_at, app_version,
+                        android_api, mode, locale, timezone, country_code, ip_hash, ip_masked
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        "legacyhash012345",
+                        yesterday,
+                        f"{yesterday}T08:00:00Z",
+                        f"{yesterday}T08:00:00Z",
+                        "0.7.5",
+                        35,
+                        "offline",
+                        "zh-CN",
+                        "Asia/Shanghai",
+                        "CN",
+                        "hash-old",
+                        "198.51.100.*",
+                    ),
+                )
+
+            resolver = IpGeoResolver(v4_db, v6_db)
+            try:
+                database = TelemetryDatabase(
+                    db_path,
+                    b"identifier-secret",
+                    30,
+                    encode_password("initial administrator password"),
+                    ip_geo=resolver,
+                )
+
+                # Device A: IPv4 first, then IPv6 later same day -> IPv4 must be retained
+                dev_a = validate_payload(payload("8d21d0ef-23ae-4df0-a090-6b7d44d4a111"))
+                database.ingest(dev_a, "203.0.113.89", "CN")
+                database.ingest(dev_a, "2409:8925:3469:d3::1", "CN")
+
+                # Device B: IPv6 first, then IPv4 later same day -> upgrades to IPv4
+                dev_b = validate_payload(payload("5f3094e4-439a-49f7-a3a6-8af0f86c5c22"))
+                database.ingest(dev_b, "2409:8925:3469:d3::1", "CN")
+                database.ingest(dev_b, "203.0.113.90", "CN")
+
+                # Device C: IPv6 only -> retains IPv6
+                dev_c = validate_payload(payload("a1b2c3d4-439a-49f7-a3a6-8af0f86c5c33"))
+                database.ingest(dev_c, "240e:3a4:3585:7642::1", "CN")
+
+                dashboard = database.dashboard(30)
+                recent_by_ip = {row["ip_address"]: row for row in dashboard["recent"]}
+                self.assertIn("198.51.100.*", recent_by_ip)
+                self.assertEqual("广东省 深圳市", recent_by_ip["198.51.100.*"]["ip_region"])
+                self.assertEqual("中国移动", recent_by_ip["198.51.100.*"]["ip_isp"])
+
+                self.assertIn("203.0.113.89", recent_by_ip)
+                self.assertEqual("江苏省 宿迁市", recent_by_ip["203.0.113.89"]["ip_region"])
+                self.assertEqual("中国电信", recent_by_ip["203.0.113.89"]["ip_isp"])
+
+                self.assertIn("203.0.113.90", recent_by_ip)
+                self.assertEqual("江苏省 宿迁市", recent_by_ip["203.0.113.90"]["ip_region"])
+
+                self.assertIn("240e:3a4:3585:7642::1", recent_by_ip)
+                self.assertEqual("江苏省 徐州市", recent_by_ip["240e:3a4:3585:7642::1"]["ip_region"])
+                self.assertNotIn("2409:8925:3469:d3::1", recent_by_ip)
+
+                regions = {item["label"]: item["value"] for item in dashboard["dimensions"]["ipRegions"]}
+                isps = {item["label"]: item["value"] for item in dashboard["dimensions"]["ipIsps"]}
+                self.assertEqual(2, regions["江苏省 宿迁市"])
+                self.assertEqual(1, regions["广东省 深圳市"])
+                self.assertEqual(1, regions["江苏省 徐州市"])
+                self.assertEqual(3, isps["中国电信"])
+                self.assertEqual(1, isps["中国移动"])
+            finally:
+                resolver.close()
+
+    def test_city_geo_resolver_and_helpers(self) -> None:
+        self.assertEqual("北京市", format_china_city_region("110000", "北京市"))
+        self.assertEqual("内蒙古 包头市", format_china_city_region("150200", "包头市"))
+        self.assertEqual("江苏省 徐州市", format_china_city_region("320300", "徐州市"))
+        self.assertEqual("240e:3a4:3585::/48", ipv6_prefix("240e:3a4:3585:7642::1", 48))
+        self.assertEqual("240e:3a4:3500::/40", ipv6_prefix("240e:3a4:3585::/48", 40))
+        self.assertIsNone(ipv6_prefix("203.0.113.89", 48))
+        self.assertTrue(regions_match("江苏省 徐州市", "江苏省 徐州市"))
+        self.assertTrue(regions_match("甘肃省", "甘肃省 兰州市"))
+        self.assertFalse(regions_match("江苏省 宿迁市", "江苏省 徐州市"))
+        self.assertTrue(regions_match("未知", "江苏省 徐州市"))
+
+        with tempfile.TemporaryDirectory() as directory:
+            geo_path = Path(directory) / "prefectures.json"
+            build_synthetic_prefectures(geo_path)
+            city_geo = CityGeoResolver(geo_path)
+            self.assertTrue(city_geo.available)
+            self.assertEqual("江苏省 徐州市", city_geo.lookup(34.68, 116.62))
+            self.assertEqual("江苏省 南京市", city_geo.lookup(32.06, 118.80))
+            self.assertEqual("上海市", city_geo.lookup(31.23, 121.47))
+            self.assertEqual("内蒙古 包头市", city_geo.lookup(40.66, 109.84))
+            # Point inside Xuzhou exterior hole -> excluded
+            self.assertEqual("", city_geo.lookup(34.45, 117.00))
+            # Point slightly outside Shanghai boundary within 0.05 deg tolerance -> coastal fallback
+            self.assertEqual("上海市", city_geo.lookup(31.23, 122.02))
+            # Outside China / far away
+            self.assertEqual("", city_geo.lookup(0.0, 0.0))
+
+            missing_city = CityGeoResolver(Path(directory) / "missing.json")
+            self.assertFalse(missing_city.available)
+            self.assertEqual("", missing_city.lookup(34.68, 116.62))
+
+    def test_ipv6_three_tier_fusion_subnet_learning_and_ipv4_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            db_path = Path(directory) / "fusion.sqlite3"
+            v4_db = Path(directory) / "v4.xdb"
+            v6_db = Path(directory) / "v6.xdb"
+            geo_path = Path(directory) / "prefectures.json"
+            build_synthetic_prefectures(geo_path)
+            build_synthetic_xdb(
+                v4_db,
+                4,
+                [
+                    ("203.0.113.0/24", "中国|江苏省|徐州市|中国电信|CN"),
+                    ("198.51.100.0/24", "中国|江苏省|南京市|中国电信|CN"),
+                    ("192.0.2.0/24", "中国|江苏省|0|中国电信|CN"),
+                ],
+            )
+            build_synthetic_xdb(
+                v6_db,
+                6,
+                [
+                    ("240e:3a4::/24", "中国|北京市|北京市|电信|CN"),
+                    ("2409:8925::/24", "中国|北京市|北京市|移动|CN"),
+                ],
+            )
+
+            ip_geo = IpGeoResolver(v4_db, v6_db)
+            city_geo = CityGeoResolver(geo_path)
+            try:
+                database = TelemetryDatabase(
+                    db_path,
+                    b"identifier-secret",
+                    30,
+                    encode_password("initial administrator password"),
+                    ip_geo=ip_geo,
+                    city_geo=city_geo,
+                )
+
+                # 1) IPv6 device with valid Xuzhou GPS -> source=gps, teaches /48 and /40
+                p1 = payload("11111111-1111-4111-8111-111111111111")
+                p1["locations"][0]["latitudeE7"] = 346_800_000
+                p1["locations"][0]["longitudeE7"] = 1_166_200_000
+                p1["locations"][0]["accuracyMeters"] = 30.0
+                database.ingest(validate_payload(p1), "240e:3a4:3511::10", "CN")
+
+                # 2) Same /48, NO GPS -> immediately learns subnet_48 (min 1 device)
+                p2 = payload("22222222-2222-4222-8222-222222222222")
+                p2["locations"] = []
+                database.ingest(validate_payload(p2), "240e:3a4:3511::20", "CN")
+
+                # 3) Different /48 in SAME /40 (240e:3a4:3500::/40), NO GPS -> only 1 device on /40 so stays 'ip' for now
+                p3 = payload("33333333-3333-4333-8333-333333333333")
+                p3["locations"] = []
+                database.ingest(validate_payload(p3), "240e:3a4:3522::30", "CN")
+
+                dash_before = database.dashboard(30)
+                by_ip_before = {row["ip_address"]: row for row in dash_before["recent"]}
+                self.assertEqual("江苏省 徐州市", by_ip_before["240e:3a4:3511::10"]["resolved_region"])
+                self.assertEqual("gps", by_ip_before["240e:3a4:3511::10"]["region_source"])
+                self.assertEqual("江苏省 徐州市", by_ip_before["240e:3a4:3511::20"]["resolved_region"])
+                self.assertEqual("subnet_48", by_ip_before["240e:3a4:3511::20"]["region_source"])
+                self.assertEqual("北京市", by_ip_before["240e:3a4:3522::30"]["resolved_region"])
+                self.assertEqual("ip", by_ip_before["240e:3a4:3522::30"]["region_source"])
+
+                # 4) Second distinct device in same /40 (different /48) reports Xuzhou GPS -> /40 reaches 2 devices & refreshes p3!
+                p4 = payload("44444444-4444-4444-8444-444444444444")
+                p4["locations"][0]["latitudeE7"] = 342_600_000
+                p4["locations"][0]["longitudeE7"] = 1_172_400_000
+                p4["locations"][0]["accuracyMeters"] = 25.0
+                database.ingest(validate_payload(p4), "240e:3a4:3533::40", "CN")
+
+                dash_mid = database.dashboard(30)
+                by_ip_mid = {row["ip_address"]: row for row in dash_mid["recent"]}
+                self.assertEqual("江苏省 徐州市", by_ip_mid["240e:3a4:3522::30"]["resolved_region"])
+                self.assertEqual("subnet_40", by_ip_mid["240e:3a4:3522::30"]["region_source"])
+
+                # 5) Conflicting /40 prefix (1 device Nanjing, 1 device Shanghai -> 50% < 80% circuit-breaker)
+                p5a = payload("55555555-5555-4555-8555-555555555551")
+                p5a["locations"][0]["latitudeE7"] = 320_600_000
+                p5a["locations"][0]["longitudeE7"] = 1_188_000_000
+                database.ingest(validate_payload(p5a), "2409:8925:4411::1", "CN")
+
+                p5b = payload("55555555-5555-4555-8555-555555555552")
+                p5b["locations"][0]["latitudeE7"] = 312_300_000
+                p5b["locations"][0]["longitudeE7"] = 1_214_700_000
+                database.ingest(validate_payload(p5b), "2409:8925:4422::2", "CN")
+
+                p5c = payload("55555555-5555-4555-8555-555555555553")
+                p5c["locations"] = []
+                database.ingest(validate_payload(p5c), "2409:8925:4433::3", "CN")
+
+                # 6) Coarse accuracy (>5000m) must NOT resolve GPS or teach subnet
+                p6 = payload("66666666-6666-4666-8666-666666666666")
+                p6["locations"][0]["latitudeE7"] = 312_300_000
+                p6["locations"][0]["longitudeE7"] = 1_214_700_000
+                p6["locations"][0]["accuracyMeters"] = 12_000.0
+                database.ingest(validate_payload(p6), "240e:3a4:9911::6", "CN")
+
+                # 7) Recent GPS (within 7 days) when no same-day GPS and no subnet match
+                today = dt.datetime.now(dt.timezone.utc).date()
+                yesterday_str = (today - dt.timedelta(days=1)).isoformat()
+                p7 = payload("77777777-7777-4777-8777-777777777777")
+                p7["date"] = yesterday_str
+                p7["locations"][0]["date"] = yesterday_str
+                p7["locations"][0]["capturedAt"] = f"{yesterday_str}T08:00:00Z"
+                p7["locations"][0]["latitudeE7"] = 320_600_000
+                p7["locations"][0]["longitudeE7"] = 1_188_000_000
+                database.ingest(validate_payload(p7), "2409:8925:8811::7", "CN")
+
+                p7_today = payload("77777777-7777-4777-8777-777777777777")
+                p7_today["locations"] = []
+                database.ingest(validate_payload(p7_today), "2409:8925:8822::7", "CN")
+
+                # 8) IPv4 same-city GPS -> no mismatch; IPv4 different-city GPS -> location_mismatch=True; province-level IPv4 -> no mismatch
+                p8 = payload("88888888-8888-4888-8888-888888888888")
+                p8["locations"][0]["latitudeE7"] = 346_800_000
+                p8["locations"][0]["longitudeE7"] = 1_166_200_000
+                database.ingest(validate_payload(p8), "203.0.113.50", "CN")
+
+                p9 = payload("99999999-9999-4999-8999-999999999999")
+                p9["locations"][0]["latitudeE7"] = 312_300_000
+                p9["locations"][0]["longitudeE7"] = 1_214_700_000
+                database.ingest(validate_payload(p9), "198.51.100.60", "CN")
+
+                p10 = payload("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+                p10["locations"][0]["latitudeE7"] = 346_800_000
+                p10["locations"][0]["longitudeE7"] = 1_166_200_000
+                database.ingest(validate_payload(p10), "192.0.2.70", "CN")
+
+                dash = database.dashboard(30)
+                by_ip = {row["ip_address"]: row for row in dash["recent"]}
+
+                self.assertEqual("北京市", by_ip["2409:8925:4433::3"]["resolved_region"])
+                self.assertEqual("ip", by_ip["2409:8925:4433::3"]["region_source"])
+
+                self.assertEqual("北京市", by_ip["240e:3a4:9911::6"]["resolved_region"])
+                self.assertEqual("ip", by_ip["240e:3a4:9911::6"]["region_source"])
+
+                self.assertEqual("江苏省 南京市", by_ip["2409:8925:8822::7"]["resolved_region"])
+                self.assertEqual("gps_recent", by_ip["2409:8925:8822::7"]["region_source"])
+
+                self.assertEqual("江苏省 徐州市", by_ip["203.0.113.50"]["resolved_region"])
+                self.assertEqual("ip", by_ip["203.0.113.50"]["region_source"])
+                self.assertFalse(by_ip["203.0.113.50"]["location_mismatch"])
+
+                self.assertEqual("江苏省 南京市", by_ip["198.51.100.60"]["resolved_region"])
+                self.assertEqual("ip", by_ip["198.51.100.60"]["region_source"])
+                self.assertEqual("上海市", by_ip["198.51.100.60"]["location_region"])
+                self.assertTrue(by_ip["198.51.100.60"]["location_mismatch"])
+
+                self.assertEqual("江苏省", by_ip["192.0.2.70"]["resolved_region"])
+                self.assertFalse(by_ip["192.0.2.70"]["location_mismatch"])
+
+                ip_regions = {item["label"]: item["value"] for item in dash["dimensions"]["ipRegions"]}
+                self.assertEqual(5, ip_regions["江苏省 徐州市"])
+
+                # 9) Reopen existing database without migration columns dropped -> verifies startup backfill preserves consistency
+                reopened = TelemetryDatabase(
+                    db_path,
+                    b"identifier-secret",
+                    30,
+                    encode_password("initial administrator password"),
+                    ip_geo=ip_geo,
+                    city_geo=city_geo,
+                )
+                self.assertEqual(
+                    "subnet_40",
+                    {row["ip_address"]: row for row in reopened.dashboard(30)["recent"]}["240e:3a4:3522::30"]["region_source"],
+                )
+            finally:
+                ip_geo.close()
+
+    def test_legacy_db_migration_and_historical_subnet_learning(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            db_path = Path(directory) / "legacy_geo.sqlite3"
+            v4_db = Path(directory) / "v4.xdb"
+            v6_db = Path(directory) / "v6.xdb"
+            geo_path = Path(directory) / "prefectures.json"
+            build_synthetic_prefectures(geo_path)
+            build_synthetic_xdb(v4_db, 4, [("203.0.113.0/24", "中国|江苏省|徐州市|电信|CN")])
+            build_synthetic_xdb(v6_db, 6, [("240e:3a4::/24", "中国|北京市|北京市|电信|CN")])
+
+            today_str = dt.datetime.now(dt.timezone.utc).date().isoformat()
+            with sqlite3.connect(db_path) as legacy:
+                legacy.executescript(
+                    """
+                    CREATE TABLE installation_days (
+                        install_hash TEXT NOT NULL,
+                        active_date TEXT NOT NULL,
+                        first_seen_at TEXT NOT NULL,
+                        last_seen_at TEXT NOT NULL,
+                        app_version TEXT NOT NULL,
+                        android_api INTEGER NOT NULL,
+                        mode TEXT NOT NULL,
+                        locale TEXT NOT NULL,
+                        timezone TEXT NOT NULL,
+                        country_code TEXT NOT NULL,
+                        ip_hash TEXT NOT NULL,
+                        ip_masked TEXT NOT NULL,
+                        ip_address TEXT NOT NULL DEFAULT '',
+                        ip_region TEXT NOT NULL DEFAULT '',
+                        ip_isp TEXT NOT NULL DEFAULT '',
+                        PRIMARY KEY (install_hash, active_date)
+                    );
+                    CREATE TABLE installation_locations (
+                        install_hash TEXT NOT NULL,
+                        location_date TEXT NOT NULL,
+                        latitude_e7 INTEGER NOT NULL,
+                        longitude_e7 INTEGER NOT NULL,
+                        accuracy_meters REAL NOT NULL,
+                        captured_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL,
+                        PRIMARY KEY (install_hash, location_date)
+                    );
+                    """
+                )
+                legacy.execute(
+                    """
+                    INSERT INTO installation_days VALUES (
+                        'histdev1', ?, ?, ?, '0.7.5', 35, 'offline', 'zh-CN', 'Asia/Shanghai',
+                        'CN', 'h1', '240e:3a4:2910::/48', '240e:3a4:2910::1', '北京市', '电信'
+                    )
+                    """,
+                    (today_str, f"{today_str}T01:00:00Z", f"{today_str}T01:00:00Z"),
+                )
+                legacy.execute(
+                    """
+                    INSERT INTO installation_locations VALUES (
+                        'histdev1', ?, 346800000, 1166200000, 20.0, ?, ?
+                    )
+                    """,
+                    (today_str, f"{today_str}T01:00:00Z", f"{today_str}T01:00:00Z"),
+                )
+                legacy.execute(
+                    """
+                    INSERT INTO installation_days VALUES (
+                        'histdev2', ?, ?, ?, '0.7.5', 35, 'offline', 'zh-CN', 'Asia/Shanghai',
+                        'CN', 'h2', '240e:3a4:2910::/48', '', '北京市', '电信'
+                    )
+                    """,
+                    (today_str, f"{today_str}T02:00:00Z", f"{today_str}T02:00:00Z"),
+                )
+
+            ip_geo = IpGeoResolver(v4_db, v6_db)
+            city_geo = CityGeoResolver(geo_path)
+            try:
+                migrated = TelemetryDatabase(
+                    db_path,
+                    b"identifier-secret",
+                    30,
+                    encode_password("initial administrator password"),
+                    ip_geo=ip_geo,
+                    city_geo=city_geo,
+                )
+                rows = {row["installation"]: row for row in migrated.dashboard(30)["recent"]}
+                self.assertEqual("江苏省 徐州市", rows["histdev1"]["resolved_region"])
+                self.assertEqual("gps", rows["histdev1"]["region_source"])
+                self.assertEqual("江苏省 徐州市", rows["histdev2"]["resolved_region"])
+                self.assertEqual("subnet_48", rows["histdev2"]["region_source"])
+            finally:
+                ip_geo.close()
 
 
 if __name__ == "__main__":

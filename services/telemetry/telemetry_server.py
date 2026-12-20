@@ -19,12 +19,16 @@ import sqlite3
 import threading
 import time
 import urllib.parse
+from collections import Counter
 from dataclasses import dataclass
 from http import HTTPStatus
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+
+from city_geo import CityGeoResolver
+from ip_geo import IpAddress, IpGeoResolver, _is_private_or_loopback
 
 
 MAX_BODY_BYTES = 32 * 1024
@@ -51,6 +55,10 @@ MAP_TILE_URL_DEFAULT = (
 MAP_ATTRIBUTION_DEFAULT = "高德地图"
 LEGACY_PAYLOAD_KEYS = frozenset({"a", "b", "c", "d", "e", "f", "g"})
 LEGACY_METRIC_KEYS = LEGACY_PAYLOAD_KEYS
+MAX_GEO_LOCATION_ACCURACY_METERS = 5_000.0
+RECENT_LOCATION_WINDOW_DAYS = 7
+SUBNET_LEARN_MIN_DEVICES = {48: 1, 40: 2}
+SUBNET_LEARN_MIN_RATIO_PERCENT = 80
 
 
 def utc_now() -> dt.datetime:
@@ -292,6 +300,102 @@ def validate_payload(payload: Any) -> dict[str, Any]:
     }
 
 
+DEFAULT_GEOIP_DIR = Path("/opt/project-call-center-telemetry/geoip")
+_CLOUDFLARE_PSEUDO_V4 = ipaddress.IPv4Network("240.0.0.0/4")
+
+
+def normalize_ip_address(value: str) -> IpAddress | None:
+    text = value.strip()
+    if not text:
+        return None
+    if text.startswith("[") and "]" in text:
+        text = text[1:text.index("]")]
+    elif text.count(":") == 1 and "." in text:
+        text = text.split(":", 1)[0]
+    try:
+        address = ipaddress.ip_address(text)
+    except ValueError:
+        return None
+    if isinstance(address, ipaddress.IPv6Address):
+        if address.ipv4_mapped is not None:
+            return address.ipv4_mapped
+        if address.sixtofour is not None:
+            return address.sixtofour
+        if address.teredo is not None:
+            return address.teredo[1]
+    return address
+
+
+def select_preferred_ip(candidates: list[str], fallback: str = "") -> str:
+    """Select the best client IP, preferring public IPv4 over IPv6."""
+    parsed: list[IpAddress] = []
+    for raw in candidates:
+        for part in raw.split(","):
+            addr = normalize_ip_address(part)
+            if addr is None:
+                continue
+            if isinstance(addr, ipaddress.IPv4Address) and addr in _CLOUDFLARE_PSEUDO_V4:
+                continue
+            parsed.append(addr)
+
+    buckets: tuple[list[IpAddress], list[IpAddress], list[IpAddress], list[IpAddress]] = ([], [], [], [])
+    for addr in parsed:
+        is_public = not (_is_private_or_loopback(addr) or addr.is_unspecified or addr.is_multicast)
+        if isinstance(addr, ipaddress.IPv4Address):
+            buckets[0 if is_public else 1].append(addr)
+        else:
+            buckets[2 if is_public else 3].append(addr)
+
+    for bucket in buckets:
+        if bucket:
+            return str(bucket[0])
+
+    fb_addr = normalize_ip_address(fallback)
+    if fb_addr is not None and not (
+        isinstance(fb_addr, ipaddress.IPv4Address) and fb_addr in _CLOUDFLARE_PSEUDO_V4
+    ):
+        return str(fb_addr)
+    return "unknown"
+
+
+def is_ipv6_text(ip_text: str) -> bool:
+    return ":" in ip_text
+
+
+def ipv6_prefix(ip_text: str, prefix_len: int) -> str | None:
+    text = ip_text.strip()
+    if not text or ":" not in text:
+        return None
+    if "/" in text:
+        try:
+            network = ipaddress.ip_network(text, strict=False)
+        except ValueError:
+            return None
+        if not isinstance(network, ipaddress.IPv6Network) or network.prefixlen < prefix_len:
+            return None
+        addr = network.network_address
+    else:
+        try:
+            addr = ipaddress.ip_address(text)
+        except ValueError:
+            return None
+        if not isinstance(addr, ipaddress.IPv6Address) or addr.ipv4_mapped is not None:
+            return None
+    return str(ipaddress.ip_network(f"{addr}/{prefix_len}", strict=False))
+
+
+def regions_match(ip_region: str, location_region: str) -> bool:
+    ip_reg = ip_region.strip()
+    loc_reg = location_region.strip()
+    if not ip_reg or not loc_reg or ip_reg in {"未知", "内网/保留", "中国"} or loc_reg in {"未知", "内网/保留", "中国"}:
+        return True
+    if ip_reg == loc_reg:
+        return True
+    if " " not in ip_reg and loc_reg.startswith(ip_reg + " "):
+        return True
+    return False
+
+
 def masked_ip(value: str) -> str:
     try:
         address = ipaddress.ip_address(value)
@@ -373,6 +477,16 @@ def validate_map_attribution(value: str) -> str:
     return normalized
 
 
+def _resolve_geo_db_path(env_name: str, filename: str) -> Path | None:
+    configured = os.environ.get(env_name, "").strip()
+    if configured:
+        return Path(configured)
+    for candidate in (DEFAULT_GEOIP_DIR / filename, Path(__file__).with_name("data") / filename):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 @dataclass(frozen=True)
 class Config:
     bind_host: str
@@ -387,6 +501,9 @@ class Config:
     secure_cookie: bool
     map_tile_url: str = MAP_TILE_URL_DEFAULT
     map_attribution: str = MAP_ATTRIBUTION_DEFAULT
+    ip2region_v4_path: Path | None = None
+    ip2region_v6_path: Path | None = None
+    china_cities_path: Path | None = None
 
     @classmethod
     def from_environment(cls) -> "Config":
@@ -411,6 +528,9 @@ class Config:
             map_attribution=validate_map_attribution(
                 os.environ.get("TELEMETRY_MAP_ATTRIBUTION", MAP_ATTRIBUTION_DEFAULT)
             ),
+            ip2region_v4_path=_resolve_geo_db_path("TELEMETRY_IP2REGION_V4_PATH", "ip2region_v4.xdb"),
+            ip2region_v6_path=_resolve_geo_db_path("TELEMETRY_IP2REGION_V6_PATH", "ip2region_v6.xdb"),
+            china_cities_path=_resolve_geo_db_path("TELEMETRY_CHINA_CITIES_PATH", "prefectures.json"),
         )
 
 
@@ -421,11 +541,15 @@ class TelemetryDatabase:
         identifier_secret: bytes,
         retention_days: int,
         admin_password_hash: str,
+        ip_geo: IpGeoResolver | None = None,
+        city_geo: CityGeoResolver | None = None,
     ) -> None:
         self.path = path
         self.identifier_secret = identifier_secret
         self.retention_days = retention_days
         self.admin_password_hash = admin_password_hash
+        self.ip_geo = ip_geo if ip_geo is not None else IpGeoResolver()
+        self.city_geo = city_geo if city_geo is not None else CityGeoResolver()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.initialize()
 
@@ -455,10 +579,27 @@ class TelemetryDatabase:
                     country_code TEXT NOT NULL,
                     ip_hash TEXT NOT NULL,
                     ip_masked TEXT NOT NULL,
+                    ip_address TEXT NOT NULL DEFAULT '',
+                    ip_region TEXT NOT NULL DEFAULT '',
+                    ip_isp TEXT NOT NULL DEFAULT '',
+                    location_region TEXT NOT NULL DEFAULT '',
+                    resolved_region TEXT NOT NULL DEFAULT '',
+                    region_source TEXT NOT NULL DEFAULT '',
                     PRIMARY KEY (install_hash, active_date)
                 );
                 CREATE INDEX IF NOT EXISTS installation_days_date ON installation_days(active_date);
                 CREATE INDEX IF NOT EXISTS installation_days_last_seen ON installation_days(last_seen_at);
+
+                CREATE TABLE IF NOT EXISTS ip_prefix_observations (
+                    prefix TEXT NOT NULL,
+                    prefix_len INTEGER NOT NULL CHECK (prefix_len IN (40, 48)),
+                    install_hash TEXT NOT NULL,
+                    region TEXT NOT NULL,
+                    observed_at TEXT NOT NULL,
+                    PRIMARY KEY (prefix, prefix_len, install_hash)
+                );
+                CREATE INDEX IF NOT EXISTS ip_prefix_obs_lookup ON ip_prefix_observations(prefix, prefix_len);
+                CREATE INDEX IF NOT EXISTS ip_prefix_obs_observed ON ip_prefix_observations(observed_at);
 
                 CREATE TABLE IF NOT EXISTS installations (
                     install_hash TEXT PRIMARY KEY,
@@ -512,6 +653,104 @@ class TelemetryDatabase:
                 CREATE INDEX IF NOT EXISTS announcements_published_at ON announcements(published_at DESC);
                 """
             )
+            installation_day_columns = {
+                row["name"] for row in db.execute("PRAGMA table_info(installation_days)").fetchall()
+            }
+            for column in (
+                "ip_address",
+                "ip_region",
+                "ip_isp",
+                "location_region",
+                "resolved_region",
+                "region_source",
+            ):
+                if column not in installation_day_columns:
+                    db.execute(f"ALTER TABLE installation_days ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
+            if self.ip_geo.available:
+                pending_geo_rows = db.execute(
+                    """
+                    SELECT install_hash, active_date, ip_address, ip_masked
+                    FROM installation_days
+                    WHERE ip_region = '' OR ip_isp = ''
+                    """
+                ).fetchall()
+                if pending_geo_rows:
+                    updates = []
+                    for row in pending_geo_rows:
+                        lookup_target = row["ip_address"] or row["ip_masked"]
+                        region, isp = self.ip_geo.lookup(lookup_target)
+                        updates.append((region, isp, row["install_hash"], row["active_date"]))
+                    db.executemany(
+                        """
+                        UPDATE installation_days
+                        SET ip_region = ?, ip_isp = ?
+                        WHERE install_hash = ? AND active_date = ?
+                        """,
+                        updates,
+                    )
+            if self.city_geo.available:
+                pending_loc_rows = db.execute(
+                    """
+                    SELECT d.install_hash, d.active_date, l.latitude_e7, l.longitude_e7
+                    FROM installation_days d
+                    JOIN installation_locations l
+                      ON l.install_hash = d.install_hash AND l.location_date = d.active_date
+                    WHERE d.location_region = '' AND l.accuracy_meters <= ?
+                    """,
+                    (MAX_GEO_LOCATION_ACCURACY_METERS,),
+                ).fetchall()
+                if pending_loc_rows:
+                    loc_updates = []
+                    for row in pending_loc_rows:
+                        loc_reg = self.city_geo.lookup(
+                            row["latitude_e7"] / 10_000_000,
+                            row["longitude_e7"] / 10_000_000,
+                        )
+                        if loc_reg:
+                            loc_updates.append((loc_reg, row["install_hash"], row["active_date"]))
+                    if loc_updates:
+                        db.executemany(
+                            """
+                            UPDATE installation_days
+                            SET location_region = ?
+                            WHERE install_hash = ? AND active_date = ?
+                            """,
+                            loc_updates,
+                        )
+            obs_seed_rows = db.execute(
+                """
+                SELECT install_hash, ip_address, ip_masked, location_region, last_seen_at
+                FROM installation_days
+                WHERE location_region != ''
+                """
+            ).fetchall()
+            if obs_seed_rows:
+                obs_updates = []
+                for row in obs_seed_rows:
+                    ip_val = row["ip_address"] or row["ip_masked"]
+                    if not is_ipv6_text(ip_val):
+                        continue
+                    for plen in (48, 40):
+                        pref = ipv6_prefix(ip_val, plen)
+                        if pref:
+                            obs_updates.append(
+                                (pref, plen, row["install_hash"], row["location_region"], row["last_seen_at"])
+                            )
+                if obs_updates:
+                    db.executemany(
+                        """
+                        INSERT INTO ip_prefix_observations (
+                            prefix, prefix_len, install_hash, region, observed_at
+                        ) VALUES (?, ?, ?, ?, ?)
+                        ON CONFLICT(prefix, prefix_len, install_hash) DO UPDATE SET
+                            region=excluded.region,
+                            observed_at=excluded.observed_at
+                        WHERE excluded.observed_at >= ip_prefix_observations.observed_at
+                        """,
+                        obs_updates,
+                    )
+            self._refresh_all_resolved_regions(db)
+
             announcement_columns = {
                 row["name"] for row in db.execute("PRAGMA table_info(announcements)").fetchall()
             }
@@ -634,11 +873,181 @@ class TelemetryDatabase:
             cursor = db.execute("DELETE FROM announcements WHERE id = ?", (announcement_id,))
         return cursor.rowcount == 1
 
+    @staticmethod
+    def _prefix_consensus_map(
+        db: sqlite3.Connection,
+        targets: set[tuple[int, str]] | None = None,
+    ) -> dict[tuple[int, str], str]:
+        if targets is not None and not targets:
+            return {}
+        if targets is None:
+            rows = db.execute(
+                "SELECT prefix_len, prefix, region FROM ip_prefix_observations"
+            ).fetchall()
+        else:
+            rows = []
+            for plen, pref in targets:
+                rows.extend(
+                    db.execute(
+                        "SELECT prefix_len, prefix, region FROM ip_prefix_observations WHERE prefix_len = ? AND prefix = ?",
+                        (plen, pref),
+                    ).fetchall()
+                )
+        buckets: dict[tuple[int, str], Counter[str]] = {}
+        for row in rows:
+            key = (int(row["prefix_len"]), row["prefix"])
+            counter = buckets.get(key)
+            if counter is None:
+                counter = Counter()
+                buckets[key] = counter
+            counter[row["region"]] += 1
+
+        consensus: dict[tuple[int, str], str] = {}
+        for (plen, pref), counter in buckets.items():
+            total = sum(counter.values())
+            if total < SUBNET_LEARN_MIN_DEVICES.get(plen, 2):
+                continue
+            top_region, top_count = counter.most_common(1)[0]
+            if top_count * 100 >= total * SUBNET_LEARN_MIN_RATIO_PERCENT:
+                consensus[(plen, pref)] = top_region
+        return consensus
+
+    @staticmethod
+    def _compute_resolved_region(
+        ip_text: str,
+        ip_region: str,
+        same_day_loc: str,
+        recent_loc: str,
+        consensus_48: str,
+        consensus_40: str,
+    ) -> tuple[str, str]:
+        if not is_ipv6_text(ip_text):
+            if ip_region and ip_region != "未知":
+                return (ip_region, "ip")
+            if same_day_loc:
+                return (same_day_loc, "gps")
+            return (ip_region or "未知", "ip")
+        if same_day_loc:
+            return (same_day_loc, "gps")
+        if consensus_48:
+            return (consensus_48, "subnet_48")
+        if consensus_40:
+            return (consensus_40, "subnet_40")
+        if recent_loc:
+            return (recent_loc, "gps_recent")
+        return (ip_region or "未知", "ip")
+
+    def _lookup_recent_location_region(
+        self,
+        db: sqlite3.Connection,
+        install_hash: str,
+        reference_date: str,
+    ) -> str:
+        if not self.city_geo.available:
+            return ""
+        try:
+            ref_date = dt.date.fromisoformat(reference_date)
+        except ValueError:
+            return ""
+        min_date = (ref_date - dt.timedelta(days=RECENT_LOCATION_WINDOW_DAYS)).isoformat()
+        row = db.execute(
+            """
+            SELECT latitude_e7, longitude_e7
+            FROM installation_locations
+            WHERE install_hash = ?
+              AND location_date BETWEEN ? AND ?
+              AND accuracy_meters <= ?
+            ORDER BY location_date DESC, captured_at DESC
+            LIMIT 1
+            """,
+            (install_hash, min_date, reference_date, MAX_GEO_LOCATION_ACCURACY_METERS),
+        ).fetchone()
+        if row is None:
+            return ""
+        return self.city_geo.lookup(row["latitude_e7"] / 10_000_000, row["longitude_e7"] / 10_000_000)
+
+    def _refresh_all_resolved_regions(self, db: sqlite3.Connection) -> None:
+        consensus = self._prefix_consensus_map(db)
+        locations_by_install: dict[str, list[tuple[str, int, int]]] = {}
+        if self.city_geo.available:
+            loc_rows = db.execute(
+                """
+                SELECT install_hash, location_date, latitude_e7, longitude_e7
+                FROM installation_locations
+                WHERE accuracy_meters <= ?
+                ORDER BY location_date DESC, captured_at DESC
+                """,
+                (MAX_GEO_LOCATION_ACCURACY_METERS,),
+            ).fetchall()
+            for loc_row in loc_rows:
+                locations_by_install.setdefault(loc_row["install_hash"], []).append(
+                    (loc_row["location_date"], loc_row["latitude_e7"], loc_row["longitude_e7"])
+                )
+
+        day_rows = db.execute(
+            """
+            SELECT install_hash, active_date, ip_address, ip_masked, ip_region,
+                   location_region, resolved_region, region_source
+            FROM installation_days
+            """
+        ).fetchall()
+        updates = []
+        for row in day_rows:
+            ip_val = row["ip_address"] or row["ip_masked"]
+            same_day_loc = row["location_region"]
+            c48 = ""
+            c40 = ""
+            recent_loc = ""
+            if is_ipv6_text(ip_val) and not same_day_loc:
+                p48 = ipv6_prefix(ip_val, 48)
+                p40 = ipv6_prefix(ip_val, 40)
+                c48 = consensus.get((48, p48), "") if p48 else ""
+                c40 = consensus.get((40, p40), "") if p40 else ""
+                if not c48 and not c40 and self.city_geo.available:
+                    candidates = locations_by_install.get(row["install_hash"], ())
+                    if candidates:
+                        try:
+                            ref_date = dt.date.fromisoformat(row["active_date"])
+                            min_date = (ref_date - dt.timedelta(days=RECENT_LOCATION_WINDOW_DAYS)).isoformat()
+                            for loc_date, lat_e7, lon_e7 in candidates:
+                                if min_date <= loc_date <= row["active_date"]:
+                                    recent_loc = self.city_geo.lookup(lat_e7 / 10_000_000, lon_e7 / 10_000_000)
+                                    if recent_loc:
+                                        break
+                        except ValueError:
+                            pass
+            new_resolved, new_source = self._compute_resolved_region(
+                ip_val,
+                row["ip_region"],
+                same_day_loc,
+                recent_loc,
+                c48,
+                c40,
+            )
+            if new_resolved != row["resolved_region"] or new_source != row["region_source"]:
+                updates.append((new_resolved, new_source, row["install_hash"], row["active_date"]))
+        if updates:
+            db.executemany(
+                """
+                UPDATE installation_days
+                SET resolved_region = ?, region_source = ?
+                WHERE install_hash = ? AND active_date = ?
+                """,
+                updates,
+            )
+
     def ingest(self, payload: dict[str, Any], client_ip: str, country_code: str) -> None:
         now = iso_timestamp()
         install_hash = keyed_hash(self.identifier_secret, payload["anonymousId"])
-        ip_hash = keyed_hash(self.identifier_secret, client_ip or "unknown")
+        resolved_ip = select_preferred_ip([client_ip], fallback="unknown")
+        ip_hash = keyed_hash(self.identifier_secret, resolved_ip)
+        ip_region, ip_isp = self.ip_geo.lookup(resolved_ip)
         country = country_code if COUNTRY_PATTERN.fullmatch(country_code) else "ZZ"
+        should_update_ip_sql = (
+            "(excluded.ip_address LIKE '%.%' AND excluded.ip_address != 'unknown') "
+            "OR (installation_days.ip_address NOT LIKE '%.%' "
+            "AND excluded.ip_address != '' AND excluded.ip_address != 'unknown')"
+        )
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             db.execute(
@@ -649,11 +1058,12 @@ class TelemetryDatabase:
                 (install_hash, now, now),
             )
             db.execute(
-                """
+                f"""
                 INSERT INTO installation_days (
                     install_hash, active_date, first_seen_at, last_seen_at, app_version,
-                    android_api, mode, locale, timezone, country_code, ip_hash, ip_masked
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    android_api, mode, locale, timezone, country_code, ip_hash, ip_masked,
+                    ip_address, ip_region, ip_isp
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(install_hash, active_date) DO UPDATE SET
                     last_seen_at=excluded.last_seen_at,
                     app_version=excluded.app_version,
@@ -662,8 +1072,11 @@ class TelemetryDatabase:
                     locale=excluded.locale,
                     timezone=excluded.timezone,
                     country_code=excluded.country_code,
-                    ip_hash=excluded.ip_hash,
-                    ip_masked=excluded.ip_masked
+                    ip_hash=CASE WHEN {should_update_ip_sql} THEN excluded.ip_hash ELSE installation_days.ip_hash END,
+                    ip_masked=CASE WHEN {should_update_ip_sql} THEN excluded.ip_masked ELSE installation_days.ip_masked END,
+                    ip_region=CASE WHEN {should_update_ip_sql} THEN excluded.ip_region ELSE installation_days.ip_region END,
+                    ip_isp=CASE WHEN {should_update_ip_sql} THEN excluded.ip_isp ELSE installation_days.ip_isp END,
+                    ip_address=CASE WHEN {should_update_ip_sql} THEN excluded.ip_address ELSE installation_days.ip_address END
                 """,
                 (
                     install_hash,
@@ -677,7 +1090,10 @@ class TelemetryDatabase:
                     payload["timezone"],
                     country,
                     ip_hash,
-                    masked_ip(client_ip),
+                    masked_ip(resolved_ip),
+                    resolved_ip,
+                    ip_region,
+                    ip_isp,
                 ),
             )
             for metric in payload["dailyMetrics"]:
@@ -732,9 +1148,155 @@ class TelemetryDatabase:
                         now,
                     ),
                 )
+
+            affected_dates = {payload["date"]}
+            loc_dates = {location["date"] for location in payload["locations"]}
+            affected_dates.update(loc_dates)
+            if self.city_geo.available and loc_dates:
+                for loc_date in loc_dates:
+                    loc_row = db.execute(
+                        """
+                        SELECT latitude_e7, longitude_e7, accuracy_meters
+                        FROM installation_locations
+                        WHERE install_hash = ? AND location_date = ?
+                        """,
+                        (install_hash, loc_date),
+                    ).fetchone()
+                    if loc_row is not None and loc_row["accuracy_meters"] <= MAX_GEO_LOCATION_ACCURACY_METERS:
+                        loc_reg = self.city_geo.lookup(
+                            loc_row["latitude_e7"] / 10_000_000,
+                            loc_row["longitude_e7"] / 10_000_000,
+                        )
+                        if loc_reg:
+                            db.execute(
+                                """
+                                UPDATE installation_days
+                                SET location_region = ?
+                                WHERE install_hash = ? AND active_date = ?
+                                """,
+                                (loc_reg, install_hash, loc_date),
+                            )
+
+            touched_prefixes: set[tuple[int, str]] = set()
+            for target_date in sorted(affected_dates):
+                day_row = db.execute(
+                    """
+                    SELECT ip_address, ip_masked, ip_region, location_region, last_seen_at
+                    FROM installation_days
+                    WHERE install_hash = ? AND active_date = ?
+                    """,
+                    (install_hash, target_date),
+                ).fetchone()
+                if day_row is None:
+                    continue
+                ip_val = day_row["ip_address"] or day_row["ip_masked"]
+                same_day_loc = day_row["location_region"]
+                if is_ipv6_text(ip_val) and same_day_loc:
+                    for plen in (48, 40):
+                        pref = ipv6_prefix(ip_val, plen)
+                        if pref:
+                            db.execute(
+                                """
+                                INSERT INTO ip_prefix_observations (
+                                    prefix, prefix_len, install_hash, region, observed_at
+                                ) VALUES (?, ?, ?, ?, ?)
+                                ON CONFLICT(prefix, prefix_len, install_hash) DO UPDATE SET
+                                    region=excluded.region,
+                                    observed_at=excluded.observed_at
+                                WHERE excluded.observed_at >= ip_prefix_observations.observed_at
+                                """,
+                                (pref, plen, install_hash, same_day_loc, day_row["last_seen_at"]),
+                            )
+                            touched_prefixes.add((plen, pref))
+                p48 = ipv6_prefix(ip_val, 48) if is_ipv6_text(ip_val) else None
+                p40 = ipv6_prefix(ip_val, 40) if is_ipv6_text(ip_val) else None
+                needed = set()
+                if p48:
+                    needed.add((48, p48))
+                if p40:
+                    needed.add((40, p40))
+                consensus = self._prefix_consensus_map(db, needed)
+                c48 = consensus.get((48, p48), "") if p48 else ""
+                c40 = consensus.get((40, p40), "") if p40 else ""
+                recent_loc = ""
+                if is_ipv6_text(ip_val) and not same_day_loc and not c48 and not c40:
+                    recent_loc = self._lookup_recent_location_region(db, install_hash, target_date)
+                new_resolved, new_source = self._compute_resolved_region(
+                    ip_val,
+                    day_row["ip_region"],
+                    same_day_loc,
+                    recent_loc,
+                    c48,
+                    c40,
+                )
+                db.execute(
+                    """
+                    UPDATE installation_days
+                    SET resolved_region = ?, region_source = ?
+                    WHERE install_hash = ? AND active_date = ?
+                    """,
+                    (new_resolved, new_source, install_hash, target_date),
+                )
+
+            if touched_prefixes:
+                refreshed_consensus = self._prefix_consensus_map(db, touched_prefixes)
+                peer_rows = db.execute(
+                    """
+                    SELECT install_hash, active_date, ip_address, ip_masked, ip_region,
+                           resolved_region, region_source
+                    FROM installation_days
+                    WHERE location_region = ''
+                      AND (ip_address LIKE '%:%' OR (ip_address = '' AND ip_masked LIKE '%:%'))
+                    """
+                ).fetchall()
+                peer_updates = []
+                for peer in peer_rows:
+                    peer_ip = peer["ip_address"] or peer["ip_masked"]
+                    p48 = ipv6_prefix(peer_ip, 48)
+                    p40 = ipv6_prefix(peer_ip, 40)
+                    if (48, p48) not in touched_prefixes and (40, p40) not in touched_prefixes:
+                        continue
+                    c48 = refreshed_consensus.get((48, p48), "") if p48 else ""
+                    c40 = refreshed_consensus.get((40, p40), "") if p40 else ""
+                    if not c48 and not c40:
+                        peer_consensus = self._prefix_consensus_map(
+                            db,
+                            {k for k in ((48, p48), (40, p40)) if k[1]},
+                        )
+                        c48 = peer_consensus.get((48, p48), "") if p48 else ""
+                        c40 = peer_consensus.get((40, p40), "") if p40 else ""
+                    recent_loc = ""
+                    if not c48 and not c40:
+                        recent_loc = self._lookup_recent_location_region(
+                            db, peer["install_hash"], peer["active_date"]
+                        )
+                    new_resolved, new_source = self._compute_resolved_region(
+                        peer_ip,
+                        peer["ip_region"],
+                        "",
+                        recent_loc,
+                        c48,
+                        c40,
+                    )
+                    if new_resolved != peer["resolved_region"] or new_source != peer["region_source"]:
+                        peer_updates.append(
+                            (new_resolved, new_source, peer["install_hash"], peer["active_date"])
+                        )
+                if peer_updates:
+                    db.executemany(
+                        """
+                        UPDATE installation_days
+                        SET resolved_region = ?, region_source = ?
+                        WHERE install_hash = ? AND active_date = ?
+                        """,
+                        peer_updates,
+                    )
+
             cutoff = (utc_now().date() - dt.timedelta(days=self.retention_days)).isoformat()
+            cutoff_ts = f"{cutoff}T00:00:00Z"
             db.execute("DELETE FROM installation_days WHERE active_date < ?", (cutoff,))
             db.execute("DELETE FROM installation_locations WHERE location_date < ?", (cutoff,))
+            db.execute("DELETE FROM ip_prefix_observations WHERE observed_at < ?", (cutoff_ts,))
 
     @staticmethod
     def _map_metrics(row: sqlite3.Row | dict[str, Any], devices: int = 1) -> dict[str, Any]:
@@ -928,7 +1490,13 @@ class TelemetryDatabase:
             return None
         latest_day = db.execute(
             """
-            SELECT last_seen_at, app_version, android_api, mode, country_code, timezone, ip_masked
+            SELECT last_seen_at, app_version, android_api, mode, country_code, timezone,
+                   ip_masked,
+                   CASE WHEN ip_address != '' THEN ip_address ELSE ip_masked END AS ip_address,
+                   CASE WHEN resolved_region != '' THEN resolved_region
+                        WHEN ip_region != '' THEN ip_region
+                        ELSE '' END AS resolved_region,
+                   ip_isp
             FROM installation_days
             WHERE install_hash = ?
             ORDER BY active_date DESC, last_seen_at DESC
@@ -966,6 +1534,9 @@ class TelemetryDatabase:
             "countryCode": latest_day["country_code"] if latest_day is not None else None,
             "timezone": latest_day["timezone"] if latest_day is not None else None,
             "ipMasked": latest_day["ip_masked"] if latest_day is not None else None,
+            "ipAddress": latest_day["ip_address"] if latest_day is not None else None,
+            "resolvedRegion": (latest_day["resolved_region"] or None) if latest_day is not None else None,
+            "ipIsp": (latest_day["ip_isp"] or None) if latest_day is not None else None,
             "locationCount": int(loc_stats["location_count"]) if loc_stats is not None else 0,
             "latestLocationDate": latest_loc["location_date"] if latest_loc is not None else None,
             "latestCapturedAt": latest_loc["captured_at"] if latest_loc is not None else None,
@@ -1194,32 +1765,54 @@ class TelemetryDatabase:
                 (start, today_text, start, start),
             ).fetchall()
             dimensions: dict[str, list[dict[str, Any]]] = {}
-            for name, column in {
+            for name, expression in {
                 "versions": "app_version",
                 "modes": "mode",
                 "countries": "country_code",
                 "timezones": "timezone",
                 "androidVersions": "android_api",
+                "ipRegions": (
+                    "CASE WHEN resolved_region != '' THEN resolved_region "
+                    "WHEN ip_region != '' THEN ip_region ELSE '未知' END"
+                ),
+                "ipIsps": "CASE WHEN ip_isp != '' THEN ip_isp ELSE '未知' END",
             }.items():
                 rows = db.execute(
                     f"""
-                    SELECT {column} AS label, COUNT(DISTINCT install_hash) AS value
+                    SELECT {expression} AS label, COUNT(DISTINCT install_hash) AS value
                     FROM installation_days WHERE active_date >= ?
-                    GROUP BY {column} ORDER BY value DESC, label LIMIT 12
+                    GROUP BY {expression} ORDER BY value DESC, label LIMIT 12
                     """,
                     (start,),
                 ).fetchall()
                 dimensions[name] = [dict(row) for row in rows]
-            recent = db.execute(
+            recent_rows = db.execute(
                 """
                 SELECT substr(install_hash, 1, 10) AS installation, install_hash AS device_key,
-                       last_seen_at, app_version, android_api, mode, locale, timezone,
-                       country_code, ip_masked
+                       last_seen_at, app_version, android_api, mode, locale, timezone, country_code,
+                       CASE WHEN ip_address != '' THEN ip_address ELSE ip_masked END AS ip_address,
+                       ip_masked,
+                       CASE WHEN ip_region != '' THEN ip_region ELSE '未知' END AS ip_region,
+                       location_region,
+                       CASE WHEN resolved_region != '' THEN resolved_region
+                            WHEN ip_region != '' THEN ip_region
+                            ELSE '未知' END AS resolved_region,
+                       CASE WHEN region_source != '' THEN region_source ELSE 'ip' END AS region_source,
+                       CASE WHEN ip_isp != '' THEN ip_isp ELSE '未知' END AS ip_isp
                 FROM installation_days WHERE active_date >= ?
                 ORDER BY last_seen_at DESC LIMIT 100
                 """,
                 (start,),
             ).fetchall()
+        recent: list[dict[str, Any]] = []
+        for row in recent_rows:
+            item = dict(row)
+            item["location_mismatch"] = (
+                not is_ipv6_text(item["ip_address"])
+                and bool(item["location_region"])
+                and not regions_match(item["ip_region"], item["location_region"])
+            )
+            recent.append(item)
         return {
             "generatedAt": iso_timestamp(),
             "rangeDays": days,
@@ -1227,8 +1820,8 @@ class TelemetryDatabase:
             "metrics": metrics,
             "trend": [dict(row) for row in trend_rows],
             "dimensions": dimensions,
-            "recent": [dict(row) for row in recent],
-            "notice": "仅统计当前已启用匿名使用统计的安装；IP 已脱敏，地区为国家/时区级估算。",
+            "recent": recent,
+            "notice": "仅统计当前已启用匿名使用统计的安装；IPv6 归属地支持结合设备定位与同网段自学习修正。",
         }
 
 
@@ -1265,11 +1858,9 @@ class TelemetryHandler(BaseHTTPRequestHandler):
         print(f"{self.log_date_time_string()} {masked_ip(self.client_ip())} {fmt % args}", flush=True)
 
     def client_ip(self) -> str:
-        value = self.headers.get("X-Client-IP", self.client_address[0]).strip()
-        try:
-            return str(ipaddress.ip_address(value))
-        except ValueError:
-            return self.client_address[0]
+        raw_header = self.headers.get("X-Client-IP", "")
+        candidates = [raw_header] if raw_header else []
+        return select_preferred_ip(candidates, fallback=self.client_address[0])
 
     def send_common_headers(self, content_type: str, length: int) -> None:
         self.send_header("Content-Type", content_type)
@@ -1764,14 +2355,28 @@ class TelemetryServer(ThreadingHTTPServer):
 
     def __init__(self, config: Config) -> None:
         self.config = config
-        self.database = TelemetryDatabase(
-            config.database_path,
-            config.identifier_secret,
-            config.retention_days,
-            config.admin_password_hash,
-        )
-        self.login_limiter = LoginLimiter()
-        super().__init__((config.bind_host, config.bind_port), TelemetryHandler)
+        self.ip_geo = IpGeoResolver(config.ip2region_v4_path, config.ip2region_v6_path)
+        self.city_geo = CityGeoResolver(config.china_cities_path)
+        try:
+            self.database = TelemetryDatabase(
+                config.database_path,
+                config.identifier_secret,
+                config.retention_days,
+                config.admin_password_hash,
+                ip_geo=self.ip_geo,
+                city_geo=self.city_geo,
+            )
+            self.login_limiter = LoginLimiter()
+            super().__init__((config.bind_host, config.bind_port), TelemetryHandler)
+        except Exception:
+            self.ip_geo.close()
+            raise
+
+    def server_close(self) -> None:
+        try:
+            super().server_close()
+        finally:
+            self.ip_geo.close()
 
 
 def main() -> None:

@@ -36,6 +36,8 @@ const sample = {
     modes: [{ label: 'offline', value: 3 }],
     countries: [{ label: 'CN', value: 3 }],
     timezones: [{ label: 'Asia/Shanghai', value: 3 }],
+    ipRegions: [{ label: '江苏省 宿迁市', value: 3 }],
+    ipIsps: [{ label: '中国电信', value: 3 }],
   },
   recent: [{
     installation: 'a1b2c3d4e5',
@@ -47,7 +49,14 @@ const sample = {
     locale: 'zh-CN',
     timezone: 'Asia/Shanghai',
     country_code: 'CN',
+    ip_address: '203.0.113.89',
     ip_masked: '203.0.113.*',
+    ip_region: '江苏省 宿迁市',
+    location_region: '江苏省 宿迁市',
+    resolved_region: '江苏省 宿迁市',
+    region_source: 'ip',
+    location_mismatch: false,
+    ip_isp: '中国电信',
   }],
   notice: '仅统计当前已启用匿名使用统计的安装。',
 };
@@ -140,12 +149,16 @@ assert.equal(document.querySelectorAll('.trend-svg .gridline').length, 5);
 assert.equal(document.querySelectorAll('.trend-svg .date-label').length, 10);
 assert.equal(document.querySelector('.trend-svg .date-label').textContent, '07-01');
 assert.equal(document.querySelector('.trend-svg .date-label:last-child').textContent, '07-30');
-assert.equal(document.querySelectorAll('.bar-row .bar-fill').length, 5);
+assert.equal(document.querySelectorAll('.bar-row .bar-fill').length, 7);
+assert.match(document.querySelector('#ip-regions').textContent, /江苏省 宿迁市/);
+assert.match(document.querySelector('#ip-isps').textContent, /中国电信/);
 assert.equal(document.querySelectorAll('#recent tr').length, 1);
-assert.equal(document.querySelectorAll('#recent tr:first-child td').length, 7);
+assert.equal(document.querySelectorAll('#recent tr:first-child td').length, 9);
 assert.equal(document.querySelector('#recent .mode-tag').parentElement.tagName, 'TD');
 assert.match(document.querySelector('#metrics').textContent, /外呼总量/);
-assert.match(document.querySelector('#recent').textContent, /203\.0\.113\.\*/);
+assert.match(document.querySelector('#recent').textContent, /203\.0\.113\.89/);
+assert.match(document.querySelector('#recent').textContent, /江苏省 宿迁市/);
+assert.match(document.querySelector('#recent').textContent, /中国电信/);
 assert.equal(document.querySelector('#error').hidden, true);
 assert.equal(document.querySelector('#loading').hidden, true);
 assert.equal(dom.window.getComputedStyle(document.querySelector('#loading')).display, 'none');
@@ -400,6 +413,8 @@ dom.window.fetch = async (url, options = {}) => {
               appVersion: '0.7.7',
               androidApi: 35,
               countryCode: 'CN',
+              resolvedRegion: '江苏省 宿迁市',
+              ipAddress: '203.0.113.89',
               ipMasked: '203.0.113.*',
               lastSeenAt: '2026-08-20T05:00:00Z',
               locationCount: 2,
@@ -413,6 +428,8 @@ dom.window.fetch = async (url, options = {}) => {
               appVersion: '0.7.6',
               androidApi: 34,
               countryCode: 'CN',
+              resolvedRegion: '江苏省 徐州市',
+              ipAddress: '203.0.113.90',
               ipMasked: '203.0.113.*',
               lastSeenAt: '2026-08-19T05:00:00Z',
               locationCount: 0,
@@ -436,6 +453,8 @@ dom.window.fetch = async (url, options = {}) => {
           appVersion: '0.7.7',
           androidApi: 35,
           countryCode: 'CN',
+          resolvedRegion: '江苏省 宿迁市',
+          ipAddress: '203.0.113.89',
           ipMasked: '203.0.113.*',
           lastSeenAt: '2026-08-20T05:00:00Z',
           locationCount: 2,
@@ -464,6 +483,8 @@ dom.window.fetch = async (url, options = {}) => {
             appVersion: '0.7.6',
             androidApi: 34,
             countryCode: 'CN',
+            resolvedRegion: '江苏省 徐州市',
+            ipAddress: '203.0.113.90',
             ipMasked: '203.0.113.*',
             lastSeenAt: '2026-08-19T05:00:00Z',
             locationCount: 0,
@@ -492,6 +513,8 @@ dom.window.fetch = async (url, options = {}) => {
             appVersion: '0.7.7',
             androidApi: 35,
             countryCode: 'CN',
+            resolvedRegion: '江苏省 宿迁市',
+            ipAddress: '203.0.113.89',
             ipMasked: '203.0.113.*',
             lastSeenAt: '2026-08-20T05:00:00Z',
             locationCount: 2,
@@ -514,6 +537,8 @@ dom.window.fetch = async (url, options = {}) => {
           appVersion: '0.7.7',
           androidApi: 35,
           countryCode: 'CN',
+          resolvedRegion: '江苏省 宿迁市',
+          ipAddress: '203.0.113.89',
           ipMasked: '203.0.113.*',
           lastSeenAt: '2026-08-20T05:00:00Z',
           locationCount: 2,
@@ -544,12 +569,14 @@ await new Promise((resolve) => setTimeout(resolve, 0));
 assert.equal(document.querySelector('#map-search-results').hidden, false);
 const options = document.querySelectorAll('#map-search-results .map-search-option');
 assert.equal(options.length, 2);
+assert.match(options[0].textContent, /江苏省 宿迁市/);
 options[1].click();
 await new Promise((resolve) => setTimeout(resolve, 0));
 assert.equal(document.querySelector('#map-search-results').hidden, true);
 assert.equal(deviceSearchInput.value, 'a1b2ffffff');
 assert.equal(document.querySelector('#track-device-meta').hidden, false);
 assert.match(document.querySelector('#track-device-meta').textContent, /在线模式/);
+assert.match(document.querySelector('#track-device-meta').textContent, /江苏省 徐州市/);
 assert.match(document.querySelector('#track-timeline').textContent, /尚未产生定位快照/);
 
 // Clicking recent table installation button loads track and offers historical fallback button
@@ -568,5 +595,69 @@ assert.equal(document.querySelector('#track-device-meta').hidden, false);
 document.querySelector('#map-device-clear').click();
 assert.equal(deviceSearchInput.value, '');
 assert.equal(document.querySelector('#map-track-panel').hidden, true);
+
+// Test recent table region badges and IPv4 location mismatch warning
+const badgeRows = [
+  {
+    installation: 'gps1111111',
+    last_seen_at: '2026-08-20T05:00:00Z',
+    app_version: '0.7.5',
+    android_api: 35,
+    mode: 'offline',
+    locale: 'zh-CN',
+    timezone: 'Asia/Shanghai',
+    country_code: 'CN',
+    ip_address: '240e:3a4:3511::1',
+    ip_region: '北京市',
+    location_region: '江苏省 徐州市',
+    resolved_region: '江苏省 徐州市',
+    region_source: 'gps',
+    location_mismatch: false,
+    ip_isp: '电信',
+  },
+  {
+    installation: 'sub2222222',
+    last_seen_at: '2026-08-20T04:00:00Z',
+    app_version: '0.7.5',
+    android_api: 35,
+    mode: 'offline',
+    locale: 'zh-CN',
+    timezone: 'Asia/Shanghai',
+    country_code: 'CN',
+    ip_address: '240e:3a4:3522::2',
+    ip_region: '北京市',
+    location_region: '',
+    resolved_region: '江苏省 徐州市',
+    region_source: 'subnet_40',
+    location_mismatch: false,
+    ip_isp: '电信',
+  },
+  {
+    installation: 'mis3333333',
+    last_seen_at: '2026-08-20T03:00:00Z',
+    app_version: '0.7.5',
+    android_api: 35,
+    mode: 'online',
+    locale: 'zh-CN',
+    timezone: 'Asia/Shanghai',
+    country_code: 'CN',
+    ip_address: '203.0.113.89',
+    ip_region: '江苏省 南京市',
+    location_region: '上海市',
+    resolved_region: '江苏省 南京市',
+    region_source: 'ip',
+    location_mismatch: true,
+    ip_isp: '中国电信',
+  },
+];
+dom.window.eval(`renderRecent(${JSON.stringify(badgeRows)})`);
+const renderedRows = document.querySelectorAll('#recent tr');
+assert.equal(renderedRows.length, 3);
+assert.equal(renderedRows[0].querySelector('.region-badge.gps').textContent, '定位');
+assert.match(renderedRows[0].children[7].title, /来源：当日定位/);
+assert.equal(renderedRows[1].querySelector('.region-badge.subnet').textContent, '网段学习');
+assert.match(renderedRows[1].children[7].title, /网段学习 \/40/);
+assert.equal(renderedRows[2].querySelector('.region-badge.mismatch').textContent, '定位不符');
+assert.match(renderedRows[2].children[7].title, /设备定位：上海市/);
 
 console.log('Dashboard DOM rendering passed');

@@ -86,7 +86,7 @@ function renderMetrics(data) {
     ['接通率', `${(m.connectionRate * 100).toFixed(1)}%`, `未知 ${number.format(m.unknownCount)} 通不计入分母`, 'primary'],
     ['总通话时长', duration(m.totalDurationSeconds), '仅汇总已接通通话', 'amber'],
     ['平均通话时长', duration(m.averageDurationSeconds), '按接通通话计算', 'amber'],
-    ['来源 IP 数', number.format(m.ipCount), 'IP 仅保存 HMAC 与脱敏网段', 'neutral'],
+    ['来源 IP 数', number.format(m.ipCount), '按来源 IP 去重统计', 'neutral'],
     ['明细保留', `${data.retentionDays} 天`, '汇总数据长期保留', 'neutral'],
   ];
   byId('metrics').replaceChildren(...values.map((item) => metric(...item)));
@@ -240,9 +240,19 @@ function renderBars(id, rows, formatter = (value) => String(value)) {
   byId(id).replaceChildren(...nodes);
 }
 
+const regionSourceLabels = {
+  ip: 'IP 库',
+  gps: '当日定位',
+  gps_recent: '近7天定位',
+  subnet_48: '网段学习 /48',
+  subnet_40: '网段学习 /40',
+};
+
 function renderRecent(rows) {
   const nodes = rows.map((row) => {
     const tr = document.createElement('tr');
+    const displayRegion = row.resolved_region || row.ip_region || '未知';
+    const sourceKey = row.region_source || 'ip';
     const values = [
       dateTime.format(new Date(row.last_seen_at)),
       row.installation,
@@ -250,7 +260,9 @@ function renderRecent(rows) {
       row.app_version,
       `API ${row.android_api}`,
       `${countryNames[row.country_code] || row.country_code} / ${row.timezone}`,
-      row.ip_masked,
+      row.ip_address || row.ip_masked || '未知',
+      displayRegion,
+      row.ip_isp || '未知',
     ];
     values.forEach((value, index) => {
       const td = document.createElement('td');
@@ -270,6 +282,43 @@ function renderRecent(rows) {
         tag.className = `mode-tag ${row.mode === 'offline' ? 'offline' : 'online'}`;
         tag.textContent = value;
         td.append(tag);
+      } else if (index === 7) {
+        const cell = document.createElement('span');
+        cell.className = 'region-cell';
+        const textSpan = document.createElement('span');
+        textSpan.className = 'region-text';
+        textSpan.textContent = value;
+        cell.append(textSpan);
+        if (sourceKey === 'gps' || sourceKey === 'gps_recent') {
+          const badge = document.createElement('span');
+          badge.className = 'region-badge gps';
+          badge.textContent = sourceKey === 'gps' ? '定位' : '近期定位';
+          cell.append(badge);
+        } else if (sourceKey === 'subnet_48' || sourceKey === 'subnet_40') {
+          const badge = document.createElement('span');
+          badge.className = 'region-badge subnet';
+          badge.textContent = '网段学习';
+          cell.append(badge);
+        }
+        if (row.location_mismatch) {
+          const badge = document.createElement('span');
+          badge.className = 'region-badge mismatch';
+          badge.textContent = '定位不符';
+          cell.append(badge);
+        }
+        td.append(cell);
+        const sourceLabel = regionSourceLabels[sourceKey] || 'IP 库';
+        const rawIpRegion = row.ip_region || '未知';
+        const locRegion = row.location_region || '无';
+        const tooltipParts = [
+          `最终：${displayRegion}（来源：${sourceLabel}）`,
+          `原始 IP 库：${rawIpRegion}`,
+          `设备定位：${locRegion}`,
+        ];
+        if (row.location_mismatch) {
+          tooltipParts.push('提醒：IP 归属地与设备定位城市不一致');
+        }
+        td.title = tooltipParts.join('｜');
       } else {
         td.textContent = value;
       }
@@ -281,7 +330,7 @@ function renderRecent(rows) {
   if (!nodes.length) {
     const tr = document.createElement('tr');
     const td = document.createElement('td');
-    td.colSpan = 7;
+    td.colSpan = 9;
     td.className = 'muted';
     td.textContent = '暂无已启用统计的活跃安装';
     tr.append(td);
@@ -729,6 +778,7 @@ function renderDeviceSearchResults(matches, truncated) {
     const metaParts = [];
     if (item.mode) metaParts.push(item.mode === 'offline' ? '离线' : '在线');
     if (item.appVersion) metaParts.push(`v${item.appVersion}`);
+    if (item.resolvedRegion && item.resolvedRegion !== '未知') metaParts.push(item.resolvedRegion);
     if (item.lastSeenAt) metaParts.push(`活跃 ${dateTime.format(new Date(item.lastSeenAt))}`);
     const metaEl = document.createElement('div');
     metaEl.className = 'map-search-option-meta';
@@ -893,8 +943,13 @@ function renderTrackDeviceMeta(device) {
   if (device.mode) chips.push(device.mode === 'offline' ? '离线模式' : '在线模式');
   if (device.appVersion) chips.push(`v${device.appVersion}`);
   if (device.androidApi) chips.push(`API ${device.androidApi}`);
-  if (device.countryCode) chips.push(countryNames[device.countryCode] || device.countryCode);
-  if (device.ipMasked) chips.push(`IP ${device.ipMasked}`);
+  if (device.resolvedRegion && device.resolvedRegion !== '未知') {
+    chips.push(device.resolvedRegion);
+  } else if (device.countryCode) {
+    chips.push(countryNames[device.countryCode] || device.countryCode);
+  }
+  const displayIp = device.ipAddress || device.ipMasked;
+  if (displayIp) chips.push(`IP ${displayIp}`);
   if (device.lastSeenAt) chips.push(`活跃 ${dateTime.format(new Date(device.lastSeenAt))}`);
   if (!chips.length) {
     metaEl.hidden = true;
@@ -1325,6 +1380,8 @@ async function load() {
     renderTrend(data.trend);
     renderBars('versions', data.dimensions.versions);
     renderBars('android', data.dimensions.androidVersions, (value) => `Android API ${value}`);
+    renderBars('ip-regions', data.dimensions.ipRegions || []);
+    renderBars('ip-isps', data.dimensions.ipIsps || []);
     renderBars('modes', data.dimensions.modes, (value) => value === 'offline' ? '离线模式' : '在线模式');
     renderBars('countries', data.dimensions.countries, (value) => countryNames[value] || value);
     renderBars('timezones', data.dimensions.timezones);

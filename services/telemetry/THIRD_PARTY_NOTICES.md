@@ -24,6 +24,26 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
+## ip2region (.xdb offline IP database & format)
+
+Apache License 2.0
+
+Copyright (c) The Ip2Region Authors (lionsoul2014/ip2region)
+
+Licensed under the Apache License, Version 2.0 (the "License"); you may not use
+this file except in compliance with the License. You may obtain a copy of the
+License at http://www.apache.org/licenses/LICENSE-2.0.
+
+## cn-atlas (China prefecture boundaries GeoJSON)
+
+ISC License
+
+Copyright (c) BarbarossaWang (https://github.com/BarbarossaWang/cn-atlas)
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
 ## Leaflet 1.9.4
 
 BSD 2-Clause License

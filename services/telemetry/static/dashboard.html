@@ -241,6 +241,11 @@
           <div class="dimension-group"><span class="dimension-label">Android API</span><div id="android" class="bar-list"></div></div>
         </article>
         <article class="dashboard-panel dimension-panel">
+          <div class="panel-heading"><div><h3>IP 归属地与运营商</h3><p>来源 IP 地理归属与网络运营商</p></div></div>
+          <div class="dimension-group"><span class="dimension-label">IP 归属地</span><div id="ip-regions" class="bar-list"></div></div>
+          <div class="dimension-group"><span class="dimension-label">IP 运营商</span><div id="ip-isps" class="bar-list"></div></div>
+        </article>
+        <article class="dashboard-panel dimension-panel">
           <div class="panel-heading"><div><h3>使用模式</h3><p>在线与离线工作方式</p></div></div>
           <div class="dimension-group"><span class="dimension-label">模式</span><div id="modes" class="bar-list"></div></div>
         </article>
@@ -257,13 +262,13 @@
         <div>
           <p class="section-kicker">Activity</p>
           <h2 id="recent-title">最近活跃安装</h2>
-          <p>随机标识和 IP 均经过脱敏，明细按保留周期自动清理</p>
+          <p>随机标识已脱敏，点击安装标识可直接跳转地图定位，明细按保留周期自动清理</p>
         </div>
       </div>
       <div class="dashboard-panel table-panel">
         <div class="table-wrap">
           <table class="data-table recent-table">
-          <thead><tr><th>最后活跃</th><th>安装标识</th><th>模式</th><th>APP</th><th>Android</th><th>国家/时区</th><th>脱敏 IP</th></tr></thead>
+          <thead><tr><th>最后活跃</th><th>安装标识</th><th>模式</th><th>APP</th><th>Android</th><th>国家/时区</th><th>IP 地址</th><th>IP 归属地</th><th>IP 运营商</th></tr></thead>
           <tbody id="recent"></tbody>
           </table>
         </div>
