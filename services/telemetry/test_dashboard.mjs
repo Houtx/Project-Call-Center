@@ -153,8 +153,9 @@ assert.equal(document.querySelectorAll('.bar-row .bar-fill').length, 7);
 assert.match(document.querySelector('#ip-regions').textContent, /江苏省 宿迁市/);
 assert.match(document.querySelector('#ip-isps').textContent, /中国电信/);
 assert.equal(document.querySelectorAll('#recent tr').length, 1);
-assert.equal(document.querySelectorAll('#recent tr:first-child td').length, 9);
+assert.equal(document.querySelectorAll('#recent tr:first-child td').length, 10);
 assert.equal(document.querySelector('#recent .mode-tag').parentElement.tagName, 'TD');
+assert.equal(document.querySelectorAll('.bar-row .bar-pct').length, 7);
 assert.match(document.querySelector('#metrics').textContent, /外呼总量/);
 assert.match(document.querySelector('#recent').textContent, /203\.0\.113\.89/);
 assert.match(document.querySelector('#recent').textContent, /江苏省 宿迁市/);
@@ -596,12 +597,34 @@ document.querySelector('#map-device-clear').click();
 assert.equal(deviceSearchInput.value, '');
 assert.equal(document.querySelector('#map-track-panel').hidden, true);
 
-// Test recent table region badges and IPv4 location mismatch warning
+// Test trend mode switcher (calls -> installations -> rate) and day drill-down
+const trendTabs = document.querySelectorAll('#trend-mode-tabs .segmented-tab');
+assert.equal(trendTabs.length, 3);
+trendTabs[1].click();
+assert.equal(document.querySelectorAll('.trend-svg rect.bar-installations').length, 30);
+trendTabs[2].click();
+assert.ok(document.querySelector('.trend-svg path.rate-line'));
+assert.equal(document.querySelectorAll('.trend-svg circle.rate-dot').length, 30);
+trendTabs[0].click();
+assert.equal(document.querySelectorAll('.trend-svg rect.bar').length, 30);
+
+// Test live mobile announcement preview and length badge
+const titleInput = document.querySelector('#announcement-title');
+const contentInput = document.querySelector('#announcement-content');
+titleInput.value = '版本更新说明';
+titleInput.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+contentInput.value = '本次升级优化了 UI 与易用性。';
+contentInput.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+assert.equal(document.querySelector('#announcement-preview-title').textContent, '版本更新说明');
+assert.equal(document.querySelector('#announcement-preview-content').textContent, '本次升级优化了 UI 与易用性。');
+assert.ok(document.querySelector('#announcement-length-badge').classList.contains('is-ok'));
+
+// Test recent table region badges, filters, sort, and IPv4 location mismatch warning
 const badgeRows = [
   {
     installation: 'gps1111111',
     last_seen_at: '2026-08-20T05:00:00Z',
-    app_version: '0.7.5',
+    app_version: '0.7.7',
     android_api: 35,
     mode: 'offline',
     locale: 'zh-CN',
@@ -614,6 +637,11 @@ const badgeRows = [
     region_source: 'gps',
     location_mismatch: false,
     ip_isp: '电信',
+    call_count: 42,
+    connected_count: 21,
+    connection_rate: 0.5,
+    has_location: true,
+    latest_location_date: '2026-08-20',
   },
   {
     installation: 'sub2222222',
@@ -631,11 +659,15 @@ const badgeRows = [
     region_source: 'subnet_40',
     location_mismatch: false,
     ip_isp: '电信',
+    call_count: 8,
+    connected_count: 2,
+    connection_rate: 0.25,
+    has_location: false,
   },
   {
     installation: 'mis3333333',
     last_seen_at: '2026-08-20T03:00:00Z',
-    app_version: '0.7.5',
+    app_version: '0.7.6',
     android_api: 35,
     mode: 'online',
     locale: 'zh-CN',
@@ -648,16 +680,34 @@ const badgeRows = [
     region_source: 'ip',
     location_mismatch: true,
     ip_isp: '中国电信',
+    call_count: 100,
+    connected_count: 60,
+    connection_rate: 0.6,
+    has_location: true,
+    latest_location_date: '2026-08-20',
   },
 ];
 dom.window.eval(`renderRecent(${JSON.stringify(badgeRows)})`);
 const renderedRows = document.querySelectorAll('#recent tr');
 assert.equal(renderedRows.length, 3);
 assert.equal(renderedRows[0].querySelector('.region-badge.gps').textContent, '定位');
-assert.match(renderedRows[0].children[7].title, /来源：当日定位/);
+assert.match(renderedRows[0].children[8].title, /来源：当日定位/);
 assert.equal(renderedRows[1].querySelector('.region-badge.subnet').textContent, '网段学习');
-assert.match(renderedRows[1].children[7].title, /网段学习 \/40/);
+assert.match(renderedRows[1].children[8].title, /网段学习 \/40/);
 assert.equal(renderedRows[2].querySelector('.region-badge.mismatch').textContent, '定位不符');
-assert.match(renderedRows[2].children[7].title, /设备定位：上海市/);
+assert.match(renderedRows[2].children[8].title, /设备定位：上海市/);
+
+// Filter by mismatch status and sort by calls
+const statusSelect = document.querySelector('#recent-status-filter');
+statusSelect.value = 'mismatch';
+statusSelect.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+assert.equal(document.querySelectorAll('#recent tr').length, 1);
+assert.match(document.querySelector('#recent tr').textContent, /mis3333333/);
+statusSelect.value = 'all';
+statusSelect.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+const sortSelect = document.querySelector('#recent-sort');
+sortSelect.value = 'calls';
+sortSelect.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+assert.match(document.querySelector('#recent tr:first-child').textContent, /mis3333333/);
 
 console.log('Dashboard DOM rendering passed');

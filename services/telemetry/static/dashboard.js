@@ -64,56 +64,220 @@ function duration(seconds) {
   return hours ? `${hours} 小时 ${minutes} 分` : minutes ? `${minutes} 分 ${rest} 秒` : `${rest} 秒`;
 }
 
-function metric(label, value, note, tone) {
+function formatDelta(current, previous, suffix = '较昨日', isPercentPoints = false) {
+  if (previous === undefined || previous === null) return null;
+  const cur = Number(current);
+  const prev = Number(previous);
+  if (!Number.isFinite(cur) || !Number.isFinite(prev)) return null;
+  if (isPercentPoints) {
+    if (prev <= 0 && cur <= 0) return null;
+    const diffPp = (cur - prev) * 100;
+    if (Math.abs(diffPp) < 0.05) return { text: `持平`, tone: 'is-flat' };
+    const sign = diffPp > 0 ? '+' : '';
+    return { text: `${sign}${diffPp.toFixed(1)}pp ${suffix}`, tone: diffPp > 0 ? 'is-up' : 'is-down' };
+  }
+  const diff = Math.round(cur - prev);
+  if (diff === 0) return prev > 0 ? { text: `持平 ${suffix}`, tone: 'is-flat' } : null;
+  const sign = diff > 0 ? '+' : '';
+  return { text: `${sign}${number.format(diff)} ${suffix}`, tone: diff > 0 ? 'is-up' : 'is-down' };
+}
+
+function metric(label, value, note, tone, options = {}) {
   const node = document.createElement('article');
   node.className = `metric-card tone-${tone}`;
+  const head = document.createElement('div');
+  head.className = 'metric-head';
   const title = document.createElement('span');
-  const strong = document.createElement('strong');
-  const small = document.createElement('small');
+  title.className = 'metric-label';
   title.textContent = label;
+  head.append(title);
+  if (options.delta) {
+    const badge = document.createElement('span');
+    badge.className = `metric-delta ${options.delta.tone}`;
+    badge.textContent = options.delta.text;
+    head.append(badge);
+  }
+  const strong = document.createElement('strong');
   strong.textContent = value;
+  const small = document.createElement('small');
   small.textContent = note;
-  node.append(title, strong, small);
+  small.title = note;
+  node.append(head, strong);
+  if (typeof options.progress === 'number' && Number.isFinite(options.progress)) {
+    const track = document.createElement('div');
+    track.className = 'metric-progress';
+    track.setAttribute('aria-hidden', 'true');
+    const fill = document.createElement('span');
+    fill.className = 'metric-progress-fill';
+    fill.style.width = `${Math.max(0, Math.min(100, options.progress * 100)).toFixed(1)}%`;
+    track.append(fill);
+    node.append(track);
+  }
+  node.append(small);
   return node;
 }
 
 function renderMetrics(data) {
   const m = data.metrics;
+  const callsToday = m.callsToday !== undefined ? numeric(m.callsToday) : null;
+  const connectedToday = m.connectedToday !== undefined ? numeric(m.connectedToday) : 0;
+  const locatedDevices = m.locatedDevices !== undefined ? numeric(m.locatedDevices) : null;
+  const hasLatestVersion = Boolean(m.latestVersion);
+  const latestVersionRate = numeric(m.latestVersionRate);
   const values = [
-    ['今日活跃安装', number.format(m.activeToday), '已启用匿名统计', 'primary'],
-    [`近 ${data.rangeDays} 天活跃`, number.format(m.activeRange), `观测安装 ${number.format(m.observedInstallations)}`, 'teal'],
-    ['外呼总量', number.format(m.callCount), `接通 ${number.format(m.connectedCount)} · 未接 ${number.format(m.notConnectedCount)}`, 'teal'],
-    ['接通率', `${(m.connectionRate * 100).toFixed(1)}%`, `未知 ${number.format(m.unknownCount)} 通不计入分母`, 'primary'],
+    [
+      '今日活跃安装',
+      number.format(m.activeToday),
+      '已启用匿名统计',
+      'primary',
+      { delta: formatDelta(m.activeToday, m.activeYesterday, '较昨日') },
+    ],
+    callsToday !== null
+      ? [
+        '今日外呼量',
+        number.format(callsToday),
+        `今日接通 ${number.format(connectedToday)} 通`,
+        'teal',
+        { delta: formatDelta(callsToday, m.callsYesterday, '较昨日') },
+      ]
+      : [
+        '来源 IP 数',
+        number.format(m.ipCount),
+        '按来源 IP 去重统计',
+        'neutral',
+      ],
+    [
+      `近 ${data.rangeDays} 天活跃`,
+      number.format(m.activeRange),
+      locatedDevices !== null
+        ? `累计观测 ${number.format(m.observedInstallations)} · 已定位 ${number.format(locatedDevices)}`
+        : `观测安装 ${number.format(m.observedInstallations)}`,
+      'teal',
+      {
+        delta: data.rangeDays <= (data.retentionDays || 30)
+          ? formatDelta(m.activeRange, m.previousActiveRange, '较上期')
+          : null,
+      },
+    ],
+    [
+      '外呼总量',
+      number.format(m.callCount),
+      `接通 ${number.format(m.connectedCount)} · 未接 ${number.format(m.notConnectedCount)}`,
+      'teal',
+      { delta: formatDelta(m.callCount, m.previousCallCount, '较上期') },
+    ],
+    [
+      '有效接通率',
+      `${(numeric(m.connectionRate) * 100).toFixed(1)}%`,
+      `未知 ${number.format(m.unknownCount)} 通不计入分母`,
+      'primary',
+      {
+        delta: formatDelta(m.connectionRate, m.previousConnectionRate, '较上期', true),
+        progress: numeric(m.connectionRate),
+      },
+    ],
     ['总通话时长', duration(m.totalDurationSeconds), '仅汇总已接通通话', 'amber'],
     ['平均通话时长', duration(m.averageDurationSeconds), '按接通通话计算', 'amber'],
-    ['来源 IP 数', number.format(m.ipCount), '按来源 IP 去重统计', 'neutral'],
-    ['明细保留', `${data.retentionDays} 天`, '汇总数据长期保留', 'neutral'],
+    hasLatestVersion
+      ? [
+        `最新版 v${m.latestVersion} 覆盖`,
+        `${(latestVersionRate * 100).toFixed(1)}%`,
+        `${number.format(m.latestVersionDevices || 0)} / ${number.format(m.activeRange)} 台活跃 · 来源 IP ${number.format(m.ipCount)}`,
+        'teal',
+        { progress: latestVersionRate },
+      ]
+      : ['来源 IP 数', number.format(m.ipCount), `明细保留 ${data.retentionDays} 天`, 'neutral'],
   ];
   byId('metrics').replaceChildren(...values.map((item) => metric(...item)));
 }
 
+let lastTrendRows = [];
+let activeTrendMode = 'calls';
+
+function rowEffectiveRate(row) {
+  const connected = numeric(row.connected);
+  if (row.not_connected !== undefined && row.not_connected !== null) {
+    const denom = connected + numeric(row.not_connected);
+    return denom > 0 ? connected / denom : 0;
+  }
+  const calls = numeric(row.calls);
+  return calls > 0 ? Math.min(1, connected / calls) : 0;
+}
+
+function updateTrendLegend() {
+  const legend = byId('trend-legend');
+  if (!legend) return;
+  const items = activeTrendMode === 'installations'
+    ? [['installations', '日活设备数']]
+    : activeTrendMode === 'rate'
+      ? [['rate', '有效接通率']]
+      : [['total', '外呼总量'], ['connected', '接通量']];
+  legend.replaceChildren(...items.map(([cls, text]) => {
+    const span = document.createElement('span');
+    const swatch = document.createElement('i');
+    swatch.className = `legend-swatch ${cls}`;
+    span.append(swatch, document.createTextNode(text));
+    return span;
+  }));
+}
+
+function drillToMapDate(dateStr) {
+  if (!dateStr) return;
+  const mapRange = byId('map-range');
+  const singleDateInput = byId('map-single-date');
+  const pickerWrap = byId('map-date-picker-wrap');
+  const singleBox = byId('map-single-date-box');
+  const customBox = byId('map-custom-date-box');
+  if (mapRange) mapRange.value = 'single';
+  if (singleDateInput) singleDateInput.value = dateStr;
+  if (pickerWrap) pickerWrap.hidden = false;
+  if (singleBox) singleBox.hidden = false;
+  if (customBox) customBox.hidden = true;
+  if (activeTrackInstallation) {
+    exitDeviceTrack({ skipLoad: true, skipRestoreView: true });
+  }
+  const mapSection = byId('map-section');
+  if (mapSection && typeof mapSection.scrollIntoView === 'function') {
+    mapSection.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+  loadMap();
+}
+
 function renderTrend(rows) {
   hideChartTooltip();
-  const values = rows.map((row) => numeric(row.calls));
-  const maximum = Math.max(1, ...values);
-  const targetStep = maximum / 4;
-  const magnitude = 10 ** Math.floor(Math.log10(targetStep));
-  const residual = targetStep / magnitude;
-  const niceFactor = residual <= 1 ? 1 : residual <= 2 ? 2 : residual <= 5 ? 5 : 10;
-  const tickStep = Math.max(1, niceFactor * magnitude);
-  const graphMaximum = tickStep * 4;
+  lastTrendRows = Array.isArray(rows) ? rows : [];
+  updateTrendLegend();
+  const isRateMode = activeTrendMode === 'rate';
+  const isInstallMode = activeTrendMode === 'installations';
+  const values = lastTrendRows.map((row) => (
+    isRateMode ? rowEffectiveRate(row) * 100 : isInstallMode ? numeric(row.installations) : numeric(row.calls)
+  ));
+  let tickStep;
+  let graphMaximum;
+  if (isRateMode) {
+    tickStep = 25;
+    graphMaximum = 100;
+  } else {
+    const maximum = Math.max(1, ...values);
+    const targetStep = maximum / 4;
+    const magnitude = 10 ** Math.floor(Math.log10(targetStep));
+    const residual = targetStep / magnitude;
+    const niceFactor = residual <= 1 ? 1 : residual <= 2 ? 2 : residual <= 5 ? 5 : 10;
+    tickStep = Math.max(1, niceFactor * magnitude);
+    graphMaximum = tickStep * 4;
+  }
   const svgNamespace = 'http://www.w3.org/2000/svg';
-  const dailyWidth = rows.length > 90 ? 14 : 24;
-  const width = Math.max(760, rows.length * dailyWidth + 58, byId('trend').clientWidth || 0);
+  const dailyWidth = lastTrendRows.length > 90 ? 14 : 24;
+  const width = Math.max(760, lastTrendRows.length * dailyWidth + 60, byId('trend').clientWidth || 0);
   const height = 250;
-  const plotLeft = 42;
-  const plotRight = width - 8;
+  const plotLeft = 46;
+  const plotRight = width - 10;
   const plotTop = 18;
   const baseline = 210;
   const plotHeight = baseline - plotTop;
-  const labelCount = Math.min(10, rows.length);
+  const labelCount = Math.min(10, lastTrendRows.length);
   const labelIndexes = new Set(Array.from({ length: labelCount }, (_, index) => (
-    labelCount === 1 ? 0 : Math.round(index * (rows.length - 1) / (labelCount - 1))
+    labelCount === 1 ? 0 : Math.round(index * (lastTrendRows.length - 1) / (labelCount - 1))
   )));
   const svg = document.createElementNS(svgNamespace, 'svg');
   svg.classList.add('trend-svg');
@@ -137,7 +301,7 @@ function renderTrend(rows) {
     label.setAttribute('x', String(plotLeft - 8));
     label.setAttribute('y', String(y + 3));
     label.setAttribute('text-anchor', 'end');
-    label.textContent = number.format(tickStep * tick);
+    label.textContent = isRateMode ? `${tickStep * tick}%` : number.format(tickStep * tick);
     gridGroup.append(gridline, label);
   });
   svg.append(gridGroup);
@@ -148,53 +312,114 @@ function renderTrend(rows) {
   axis.setAttribute('y1', String(baseline));
   axis.setAttribute('y2', String(baseline));
   svg.append(axis);
-  rows.forEach((row, index) => {
-    const slot = (plotRight - plotLeft) / Math.max(1, rows.length);
-    const calls = values[index];
+
+  const slot = (plotRight - plotLeft) / Math.max(1, lastTrendRows.length);
+  if (isRateMode && lastTrendRows.length > 0) {
+    const coords = lastTrendRows.map((row, index) => {
+      const cx = plotLeft + index * slot + slot / 2;
+      const pct = values[index];
+      const cy = baseline - (pct / graphMaximum) * plotHeight;
+      return [cx, cy];
+    });
+    const linePath = coords.map(([cx, cy], idx) => `${idx === 0 ? 'M' : 'L'}${cx.toFixed(1)} ${cy.toFixed(1)}`).join(' ');
+    const areaPath = `${linePath} L${coords[coords.length - 1][0].toFixed(1)} ${baseline} L${coords[0][0].toFixed(1)} ${baseline} Z`;
+    const areaEl = document.createElementNS(svgNamespace, 'path');
+    areaEl.classList.add('rate-area');
+    areaEl.setAttribute('d', areaPath);
+    const lineEl = document.createElementNS(svgNamespace, 'path');
+    lineEl.classList.add('rate-line');
+    lineEl.setAttribute('d', linePath);
+    svg.append(areaEl, lineEl);
+  }
+
+  lastTrendRows.forEach((row, index) => {
+    const calls = numeric(row.calls);
     const connected = Math.min(calls, numeric(row.connected));
     const installations = numeric(row.installations);
-    const barHeight = calls > 0 ? Math.max(3, Math.round((calls / graphMaximum) * plotHeight)) : 2;
-    const connectedHeight = connected > 0 ? Math.max(2, Math.round((connected / graphMaximum) * plotHeight)) : 0;
-    const barWidth = Math.min(28, slot * .68);
-    const x = plotLeft + index * slot + (slot - barWidth) / 2;
-    const connectionRate = calls ? (connected / calls) * 100 : 0;
+    const ratePct = rowEffectiveRate(row) * 100;
     const group = document.createElementNS(svgNamespace, 'g');
     group.classList.add('day-group');
     group.setAttribute('tabindex', '0');
-    group.setAttribute('role', 'img');
-    group.setAttribute('aria-label', `${row.date}，外呼总量 ${number.format(calls)}，接通 ${number.format(connected)}，接通率 ${connectionRate.toFixed(1)}%，活跃安装 ${number.format(installations)}`);
-    const bar = document.createElementNS(svgNamespace, 'rect');
-    bar.classList.add('bar');
-    bar.setAttribute('x', String(x));
-    bar.setAttribute('y', String(baseline - barHeight));
-    bar.setAttribute('width', String(barWidth));
-    bar.setAttribute('height', String(barHeight));
-    bar.setAttribute('rx', '3');
-    const connectedBar = document.createElementNS(svgNamespace, 'rect');
-    connectedBar.classList.add('bar-connected');
-    connectedBar.setAttribute('x', String(x));
-    connectedBar.setAttribute('y', String(baseline - connectedHeight));
-    connectedBar.setAttribute('width', String(barWidth));
-    connectedBar.setAttribute('height', String(connectedHeight));
-    connectedBar.setAttribute('rx', '3');
+    group.setAttribute('role', 'button');
+    group.setAttribute('aria-label', `${row.date}，外呼总量 ${number.format(calls)}，接通 ${number.format(connected)}，接通率 ${ratePct.toFixed(1)}%，活跃安装 ${number.format(installations)}，点击查看当天地图`);
+
     const tooltipLines = [
       row.date,
       `外呼总量：${number.format(calls)}`,
       `接通数：${number.format(connected)}`,
-      `接通率：${connectionRate.toFixed(1)}%`,
+      `有效接通率：${ratePct.toFixed(1)}%`,
       `活跃安装：${number.format(installations)}`,
+      '点击查看当天地图分布',
     ];
-    bindChartTooltip(group, tooltipLines);
     const title = document.createElementNS(svgNamespace, 'title');
-    title.textContent = tooltipLines.join('，');
-    group.append(title, bar, connectedBar);
+    title.textContent = tooltipLines.slice(0, 5).join('，');
+    group.append(title);
+
+    if (isRateMode) {
+      const cx = plotLeft + index * slot + slot / 2;
+      const cy = baseline - (ratePct / graphMaximum) * plotHeight;
+      const hit = document.createElementNS(svgNamespace, 'rect');
+      hit.classList.add('rate-hit');
+      hit.setAttribute('x', String(plotLeft + index * slot));
+      hit.setAttribute('y', String(plotTop));
+      hit.setAttribute('width', String(slot));
+      hit.setAttribute('height', String(plotHeight));
+      const dot = document.createElementNS(svgNamespace, 'circle');
+      dot.classList.add('rate-dot');
+      dot.setAttribute('cx', String(cx));
+      dot.setAttribute('cy', String(cy));
+      dot.setAttribute('r', lastTrendRows.length > 90 ? '2.5' : '4');
+      group.append(hit, dot);
+    } else if (isInstallMode) {
+      const barHeight = installations > 0 ? Math.max(3, Math.round((installations / graphMaximum) * plotHeight)) : 2;
+      const barWidth = Math.min(28, slot * .68);
+      const x = plotLeft + index * slot + (slot - barWidth) / 2;
+      const bar = document.createElementNS(svgNamespace, 'rect');
+      bar.classList.add('bar-installations');
+      bar.setAttribute('x', String(x));
+      bar.setAttribute('y', String(baseline - barHeight));
+      bar.setAttribute('width', String(barWidth));
+      bar.setAttribute('height', String(barHeight));
+      bar.setAttribute('rx', '3');
+      group.append(bar);
+    } else {
+      const barHeight = calls > 0 ? Math.max(3, Math.round((calls / graphMaximum) * plotHeight)) : 2;
+      const connectedHeight = connected > 0 ? Math.max(2, Math.round((connected / graphMaximum) * plotHeight)) : 0;
+      const barWidth = Math.min(28, slot * .68);
+      const x = plotLeft + index * slot + (slot - barWidth) / 2;
+      const bar = document.createElementNS(svgNamespace, 'rect');
+      bar.classList.add('bar');
+      bar.setAttribute('x', String(x));
+      bar.setAttribute('y', String(baseline - barHeight));
+      bar.setAttribute('width', String(barWidth));
+      bar.setAttribute('height', String(barHeight));
+      bar.setAttribute('rx', '3');
+      const connectedBar = document.createElementNS(svgNamespace, 'rect');
+      connectedBar.classList.add('bar-connected');
+      connectedBar.setAttribute('x', String(x));
+      connectedBar.setAttribute('y', String(baseline - connectedHeight));
+      connectedBar.setAttribute('width', String(barWidth));
+      connectedBar.setAttribute('height', String(connectedHeight));
+      connectedBar.setAttribute('rx', '3');
+      group.append(bar, connectedBar);
+    }
+
+    bindChartTooltip(group, tooltipLines);
+    group.addEventListener('click', () => drillToMapDate(row.date));
+    group.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault();
+        drillToMapDate(row.date);
+      }
+    });
     svg.append(group);
+
     if (labelIndexes.has(index)) {
       const label = document.createElementNS(svgNamespace, 'text');
       label.classList.add('date-label');
       label.setAttribute('x', String(plotLeft + index * slot + slot / 2));
       label.setAttribute('y', '236');
-      label.setAttribute('text-anchor', index === 0 ? 'start' : index === rows.length - 1 ? 'end' : 'middle');
+      label.setAttribute('text-anchor', index === 0 ? 'start' : index === lastTrendRows.length - 1 ? 'end' : 'middle');
       label.textContent = String(row.date).slice(5);
       svg.append(label);
     }
@@ -226,15 +451,21 @@ function renderBars(id, rows, formatter = (value) => String(value)) {
     fill.className = 'bar-fill';
     fill.style.width = `${Math.max(0, Math.min(100, (rowValue / maximum) * 100))}%`;
     track.append(fill);
+    const valueGroup = document.createElement('span');
+    valueGroup.className = 'bar-value-group';
     const value = document.createElement('strong');
     value.textContent = number.format(rowValue);
+    const pct = document.createElement('span');
+    pct.className = 'bar-pct';
+    pct.textContent = `${percentage.toFixed(0)}%`;
+    valueGroup.append(value, pct);
     node.setAttribute('aria-label', `${labelText}，数量 ${number.format(rowValue)}，占比 ${percentage.toFixed(1)}%`);
     bindChartTooltip(node, [
       labelText,
       `数量：${number.format(rowValue)}`,
       `占该分类总量：${percentage.toFixed(1)}%`,
     ]);
-    node.append(label, track, value);
+    node.append(label, track, valueGroup);
     return node;
   }) : [Object.assign(document.createElement('p'), { className: 'muted', textContent: '暂无数据' })];
   byId(id).replaceChildren(...nodes);
@@ -248,15 +479,96 @@ const regionSourceLabels = {
   subnet_40: '网段学习 /40',
 };
 
-function renderRecent(rows) {
-  const nodes = rows.map((row) => {
+const RECENT_PAGE_SIZE = 20;
+let allRecentRows = [];
+let recentPage = 1;
+let selectedRecentDeviceKey = null;
+
+function populateRecentVersionFilter(rows) {
+  const select = byId('recent-version-filter');
+  if (!select) return;
+  const previous = select.value || 'all';
+  const versions = [...new Set(rows.map((r) => r.app_version).filter(Boolean))].sort((a, b) => (
+    b.localeCompare(a, undefined, { numeric: true })
+  ));
+  const options = [Object.assign(document.createElement('option'), { value: 'all', textContent: '全部版本' })];
+  versions.forEach((v) => {
+    options.push(Object.assign(document.createElement('option'), { value: v, textContent: `v${v}` }));
+  });
+  select.replaceChildren(...options);
+  select.value = versions.includes(previous) ? previous : 'all';
+}
+
+function getFilteredRecentRows() {
+  const query = (byId('recent-search')?.value || '').trim().toLowerCase();
+  const modeFilter = byId('recent-mode-filter')?.value || 'all';
+  const versionFilter = byId('recent-version-filter')?.value || 'all';
+  const statusFilter = byId('recent-status-filter')?.value || 'all';
+  const sortKey = byId('recent-sort')?.value || 'last_seen';
+
+  const filtered = allRecentRows.filter((row) => {
+    if (modeFilter !== 'all' && row.mode !== modeFilter) return false;
+    if (versionFilter !== 'all' && row.app_version !== versionFilter) return false;
+    if (statusFilter === 'located' && !row.has_location) return false;
+    if (statusFilter === 'unlocated' && row.has_location) return false;
+    if (statusFilter === 'mismatch' && !row.location_mismatch) return false;
+    if (query) {
+      const haystack = [
+        row.installation,
+        row.device_key,
+        row.ip_address,
+        row.ip_masked,
+        row.resolved_region,
+        row.ip_region,
+        row.ip_isp,
+        row.app_version,
+      ].filter(Boolean).join(' ').toLowerCase();
+      if (!haystack.includes(query)) return false;
+    }
+    return true;
+  });
+
+  if (sortKey === 'calls') {
+    filtered.sort((a, b) => numeric(b.call_count) - numeric(a.call_count));
+  } else if (sortKey === 'rate') {
+    filtered.sort((a, b) => (
+      numeric(b.connection_rate) - numeric(a.connection_rate) || numeric(b.call_count) - numeric(a.call_count)
+    ));
+  }
+  return filtered;
+}
+
+function renderFilteredRecent() {
+  const filtered = getFilteredRecentRows();
+  const totalPages = Math.max(1, Math.ceil(filtered.length / RECENT_PAGE_SIZE));
+  if (recentPage > totalPages) recentPage = totalPages;
+  if (recentPage < 1) recentPage = 1;
+  const startIdx = (recentPage - 1) * RECENT_PAGE_SIZE;
+  const pageRows = filtered.slice(startIdx, startIdx + RECENT_PAGE_SIZE);
+
+  const countEl = byId('recent-count');
+  if (countEl) {
+    countEl.textContent = filtered.length === allRecentRows.length
+      ? `共 ${number.format(allRecentRows.length)} 台活跃设备`
+      : `筛选命中 ${number.format(filtered.length)} / 共 ${number.format(allRecentRows.length)} 台`;
+  }
+
+  const nodes = pageRows.map((row) => {
     const tr = document.createElement('tr');
+    const rowKey = row.device_key || row.installation;
+    tr.dataset.deviceKey = rowKey;
+    if (selectedRecentDeviceKey && rowKey === selectedRecentDeviceKey) {
+      tr.classList.add('is-selected');
+    }
     const displayRegion = row.resolved_region || row.ip_region || '未知';
     const sourceKey = row.region_source || 'ip';
+    const callsCount = numeric(row.call_count);
+    const callRate = numeric(row.connection_rate);
     const values = [
       dateTime.format(new Date(row.last_seen_at)),
       row.installation,
       row.mode === 'offline' ? '离线' : '在线',
+      callsCount > 0 ? `${number.format(callsCount)} · ${(callRate * 100).toFixed(0)}%` : '0',
       row.app_version,
       `API ${row.android_api}`,
       `${countryNames[row.country_code] || row.country_code} / ${row.timezone}`,
@@ -271,10 +583,15 @@ function renderRecent(rows) {
         const locateBtn = document.createElement('button');
         locateBtn.type = 'button';
         locateBtn.className = 'install-locate-btn';
-        locateBtn.textContent = value;
-        locateBtn.title = `在地图上查询设备 ${value} 的定位信息`;
+        const locDot = document.createElement('span');
+        locDot.className = `loc-dot${row.has_location ? ' has-loc' : ''}`;
+        locDot.setAttribute('aria-hidden', 'true');
+        locateBtn.append(locDot, document.createTextNode(value));
+        locateBtn.title = row.has_location
+          ? `已有定位（最近 ${row.latest_location_date || '有效'}），点击跳转地图`
+          : `在地图上查询设备 ${value} 的定位信息`;
         locateBtn.addEventListener('click', () => {
-          locateDeviceFromTable(row.device_key || row.installation, row.installation);
+          locateDeviceFromTable(rowKey, row.installation);
         });
         td.append(locateBtn);
       } else if (index === 2) {
@@ -282,7 +599,23 @@ function renderRecent(rows) {
         tag.className = `mode-tag ${row.mode === 'offline' ? 'offline' : 'online'}`;
         tag.textContent = value;
         td.append(tag);
-      } else if (index === 7) {
+      } else if (index === 3) {
+        const wrap = document.createElement('span');
+        wrap.className = 'calls-cell';
+        const strong = document.createElement('strong');
+        strong.textContent = number.format(callsCount);
+        wrap.append(strong);
+        if (callsCount > 0) {
+          const rateSpan = document.createElement('span');
+          rateSpan.className = `calls-rate${callRate >= 0.4 ? ' is-good' : ''}`;
+          rateSpan.textContent = `${(callRate * 100).toFixed(0)}%`;
+          wrap.append(rateSpan);
+          td.title = `外呼 ${number.format(callsCount)} 通 · 接通 ${number.format(row.connected_count || 0)} · 接通率 ${(callRate * 100).toFixed(1)}% · 时长 ${duration(row.total_duration_seconds || 0)}`;
+        } else {
+          td.title = '所选时段无外呼记录';
+        }
+        td.append(wrap);
+      } else if (index === 8) {
         const cell = document.createElement('span');
         cell.className = 'region-cell';
         const textSpan = document.createElement('span');
@@ -322,21 +655,89 @@ function renderRecent(rows) {
       } else {
         td.textContent = value;
       }
-      if ([1, 4, 6].includes(index)) td.classList.add('cell-mono');
+      if ([1, 3, 5, 7].includes(index)) td.classList.add('cell-mono');
       tr.append(td);
     });
     return tr;
   });
+
   if (!nodes.length) {
     const tr = document.createElement('tr');
     const td = document.createElement('td');
-    td.colSpan = 9;
+    td.colSpan = 10;
     td.className = 'muted';
-    td.textContent = '暂无已启用统计的活跃安装';
+    td.textContent = allRecentRows.length ? '没有符合当前筛选条件的设备' : '暂无已启用统计的活跃安装';
     tr.append(td);
     nodes.push(tr);
   }
   byId('recent').replaceChildren(...nodes);
+
+  const pager = byId('recent-pagination');
+  if (pager) {
+    if (filtered.length > RECENT_PAGE_SIZE) {
+      pager.hidden = false;
+      const endIdx = Math.min(filtered.length, startIdx + RECENT_PAGE_SIZE);
+      byId('recent-page-info').textContent = `第 ${recentPage} / ${totalPages} 页 · 显示第 ${startIdx + 1}–${endIdx} 条（共 ${filtered.length} 条）`;
+      byId('recent-prev-page').disabled = recentPage <= 1;
+      byId('recent-next-page').disabled = recentPage >= totalPages;
+    } else {
+      pager.hidden = true;
+    }
+  }
+}
+
+function renderRecent(rows) {
+  allRecentRows = Array.isArray(rows) ? rows : [];
+  recentPage = 1;
+  populateRecentVersionFilter(allRecentRows);
+  renderFilteredRecent();
+}
+
+function highlightSelectedRecentRow(deviceKey) {
+  selectedRecentDeviceKey = deviceKey || null;
+  document.querySelectorAll('#recent tr').forEach((tr) => {
+    tr.classList.toggle('is-selected', Boolean(selectedRecentDeviceKey && tr.dataset.deviceKey === selectedRecentDeviceKey));
+  });
+}
+
+function csvEscape(value) {
+  const str = String(value ?? '');
+  return /[",\r\n]/.test(str) ? `"${str.replace(/"/g, '""')}"` : str;
+}
+
+function exportRecentCsv() {
+  const rows = getFilteredRecentRows();
+  const headers = ['最后活跃', '安装标识', '模式', '时段外呼', '接通率', 'APP版本', 'Android API', '国家', '时区', 'IP地址', '归属地', '运营商', '最近定位日期', '定位不符'];
+  const lines = [headers.map(csvEscape).join(',')];
+  rows.forEach((row) => {
+    const calls = numeric(row.call_count);
+    const rate = calls > 0 ? `${(numeric(row.connection_rate) * 100).toFixed(1)}%` : '0%';
+    lines.push([
+      row.last_seen_at || '',
+      row.installation || '',
+      row.mode === 'offline' ? '离线' : '在线',
+      calls,
+      rate,
+      row.app_version || '',
+      row.android_api || '',
+      countryNames[row.country_code] || row.country_code || '',
+      row.timezone || '',
+      row.ip_address || row.ip_masked || '',
+      row.resolved_region || row.ip_region || '未知',
+      row.ip_isp || '未知',
+      row.latest_location_date || '',
+      row.location_mismatch ? '是' : '否',
+    ].map(csvEscape).join(','));
+  });
+  const blob = new Blob([`\uFEFF${lines.join('\r\n')}`], { type: 'text/csv;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = `active-devices-${formatIsoDate(new Date())}.csv`;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 const mapMetricLabels = {
@@ -633,12 +1034,16 @@ function getMapDateParams() {
 }
 
 const deviceSearchPattern = /^[0-9a-f]{4,64}$/;
+const DEFAULT_MAP_CENTER = [35.0, 106.0];
+const DEFAULT_MAP_ZOOM = 4;
 let activeTrackInstallation = null;
+let activeTrackDisplayId = '';
 let activeTrackDays = '30';
 let activeTrackLabel = '';
 let trackLayer = null;
 let trackRequestController = null;
 let deviceSearchController = null;
+let previousMapView = null;
 
 function normalizedMapBounds() {
   const bounds = distributionMap.getBounds();
@@ -847,6 +1252,7 @@ async function searchDeviceOnMap(rawQuery) {
 function locateDeviceFromTable(deviceKey, displayInstallation) {
   hideDeviceSearchResults();
   setDeviceSearchInput(displayInstallation);
+  highlightSelectedRecentRow(deviceKey || displayInstallation);
   const mapSection = byId('map-section');
   if (mapSection && typeof mapSection.scrollIntoView === 'function') {
     mapSection.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -857,7 +1263,15 @@ function locateDeviceFromTable(deviceKey, displayInstallation) {
 async function showDeviceTrack(installation, overrideDays = null, customDateRange = null) {
   if (trackRequestController) trackRequestController.abort();
   trackRequestController = typeof AbortController === 'function' ? new AbortController() : null;
+  if (!activeTrackInstallation && distributionMap && typeof distributionMap.getCenter === 'function') {
+    previousMapView = {
+      center: distributionMap.getCenter(),
+      zoom: distributionMap.getZoom(),
+    };
+  }
   activeTrackInstallation = installation;
+  activeTrackDisplayId = String(installation).slice(0, 10);
+  highlightSelectedRecentRow(installation);
 
   let startDateStr;
   let endDateStr;
@@ -982,6 +1396,8 @@ function renderDeviceTrack(trackData) {
   }
 
   byId('track-title').textContent = `设备 ${trackData.installation} 轨迹`;
+  activeTrackDisplayId = trackData.installation || activeTrackDisplayId;
+  if (trackData.deviceKey) highlightSelectedRecentRow(trackData.deviceKey);
   const rangeSuffix = activeTrackLabel || (activeTrackDays ? `近 ${activeTrackDays} 天` : '');
   byId('track-range-text').textContent = rangeSuffix && !rangeSuffix.includes(trackData.startDate)
     ? `${trackData.startDate} 至 ${trackData.endDate} · ${rangeSuffix}`
@@ -1148,10 +1564,13 @@ function renderDeviceTrack(trackData) {
   }
 }
 
-function exitDeviceTrack() {
+function exitDeviceTrack(options = {}) {
+  const { skipLoad = false, skipRestoreView = false } = options;
   if (trackRequestController) trackRequestController.abort();
   activeTrackInstallation = null;
+  activeTrackDisplayId = '';
   activeTrackLabel = '';
+  highlightSelectedRecentRow(null);
   hideDeviceSearchResults();
   setDeviceSearchInput('');
   byId('map-error').hidden = true;
@@ -1174,8 +1593,24 @@ function exitDeviceTrack() {
   const rangeEl = byId('track-range-text');
   if (rangeEl) rangeEl.textContent = '';
   if (trackLayer) trackLayer.clearLayers();
+  const savedView = previousMapView;
+  previousMapView = null;
   if (distributionMap) {
     distributionMap.closePopup();
+    if (!skipRestoreView && savedView && savedView.center && Number.isFinite(savedView.zoom)) {
+      distributionMap.setView(savedView.center, savedView.zoom);
+    }
+    if (!skipLoad) loadMap();
+  }
+}
+
+function resetMapToNationalView() {
+  if (activeTrackInstallation) {
+    exitDeviceTrack({ skipLoad: true, skipRestoreView: true });
+  }
+  if (distributionMap) {
+    distributionMap.closePopup();
+    distributionMap.setView(DEFAULT_MAP_CENTER, DEFAULT_MAP_ZOOM);
     loadMap();
   }
 }
@@ -1188,6 +1623,23 @@ function initTrackPanelEvents() {
       showDeviceTrack(activeTrackInstallation, btn.dataset.days);
     });
   });
+  const copyBtn = byId('track-copy-id');
+  if (copyBtn) {
+    copyBtn.addEventListener('click', async () => {
+      const value = activeTrackDisplayId || (activeTrackInstallation ? activeTrackInstallation.slice(0, 10) : '');
+      if (!value) return;
+      try {
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+          await navigator.clipboard.writeText(value);
+        }
+        copyBtn.textContent = '已复制';
+        setTimeout(() => { copyBtn.textContent = '复制'; }, 1400);
+      } catch {
+        copyBtn.textContent = value;
+        setTimeout(() => { copyBtn.textContent = '复制'; }, 1800);
+      }
+    });
+  }
   const trackPanel = byId('map-track-panel');
   if (trackPanel && globalThis.L && globalThis.L.DomEvent) {
     globalThis.L.DomEvent.disableClickPropagation(trackPanel);
@@ -1289,7 +1741,7 @@ function initDistributionMap() {
     ? '高德地图'
     : container.dataset.attribution;
   distributionMap = globalThis.L.map(container, { preferCanvas: true, minZoom: 2, maxZoom: 20 })
-    .setView([34.5, 105], 3);
+    .setView(DEFAULT_MAP_CENTER, DEFAULT_MAP_ZOOM);
   globalThis.L.tileLayer(tileUrl, { attribution, maxZoom: 20 }).addTo(distributionMap);
   distributionLayer = globalThis.L.layerGroup().addTo(distributionMap);
   distributionMap.on('moveend', scheduleMapLoad);
@@ -1359,10 +1811,17 @@ async function loadAnnouncements() {
   renderAnnouncements(Array.isArray(result.items) ? result.items : []);
 }
 
+let hasLoadedDashboardOnce = false;
+
 async function load() {
   const refresh = byId('refresh');
   const refreshLabel = refresh.textContent;
-  byId('loading').hidden = false;
+  const topProgress = byId('top-progress');
+  if (!hasLoadedDashboardOnce) {
+    byId('loading').hidden = false;
+  } else if (topProgress) {
+    topProgress.hidden = false;
+  }
   byId('error').hidden = true;
   refresh.disabled = true;
   refresh.textContent = '正在刷新';
@@ -1374,8 +1833,25 @@ async function load() {
     if (response.status === 401) { location.href = '/login'; return; }
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const data = await response.json();
+    hasLoadedDashboardOnce = true;
     byId('notice').textContent = data.notice;
     byId('updated-at').textContent = `更新于 ${dateTime.format(new Date(data.generatedAt))}`;
+    const retentionBadge = byId('retention-badge');
+    if (retentionBadge && data.retentionDays) {
+      retentionBadge.textContent = `明细保留 ${data.retentionDays} 天`;
+      retentionBadge.hidden = false;
+    }
+    const exceedsRetention = Number(data.rangeDays) > Number(data.retentionDays || 30);
+    const retentionWarn = byId('retention-warning');
+    if (retentionWarn) {
+      retentionWarn.textContent = `明细保留期为 ${data.retentionDays} 天：终端分布与活跃列表仅覆盖近 ${data.retentionDays} 天，外呼汇总与趋势包含全部 ${data.rangeDays} 天。`;
+      retentionWarn.hidden = !exceedsRetention;
+    }
+    const distNote = byId('distribution-retention-note');
+    if (distNote) {
+      distNote.textContent = `受明细保留期限制，展示近 ${data.retentionDays} 天`;
+      distNote.hidden = !exceedsRetention;
+    }
     renderMetrics(data);
     renderTrend(data.trend);
     renderBars('versions', data.dimensions.versions);
@@ -1391,6 +1867,7 @@ async function load() {
     byId('error').hidden = false;
   } finally {
     byId('loading').hidden = true;
+    if (topProgress) topProgress.hidden = true;
     refresh.disabled = false;
     refresh.textContent = refreshLabel;
   }
@@ -1615,9 +2092,45 @@ async function deleteAnnouncement(announcementId, button) {
   }
 }
 
-announcementContent.addEventListener('input', () => {
-  byId('announcement-count').textContent = `${announcementContent.value.length} / 2000`;
-});
+const announcementTitleInput = byId('announcement-title');
+
+function updateAnnouncementPreview() {
+  const titleVal = (announcementTitleInput?.value || '').trim();
+  const contentVal = announcementContent.value || '';
+  const length = contentVal.length;
+  byId('announcement-count').textContent = `${length} / 2000`;
+  const previewTitle = byId('announcement-preview-title');
+  const previewContent = byId('announcement-preview-content');
+  const lengthBadge = byId('announcement-length-badge');
+  if (previewTitle) {
+    previewTitle.textContent = titleVal || '公告标题预览';
+  }
+  if (previewContent) {
+    const hasContent = Boolean(contentVal.trim());
+    previewContent.textContent = hasContent ? contentVal : '输入正文后，这里将实时模拟手机端换行与阅读高度。';
+    previewContent.classList.toggle('is-placeholder', !hasContent);
+  }
+  if (lengthBadge) {
+    lengthBadge.classList.remove('is-ok', 'is-warn', 'is-long');
+    if (length === 0) {
+      lengthBadge.textContent = '建议 ≤ 120 字';
+    } else if (length <= 120) {
+      lengthBadge.textContent = '手机一屏舒适阅读';
+      lengthBadge.classList.add('is-ok');
+    } else if (length <= 240) {
+      lengthBadge.textContent = '长度适中（可能微滚）';
+      lengthBadge.classList.add('is-warn');
+    } else {
+      lengthBadge.textContent = '偏长，手机端需滚动阅读';
+      lengthBadge.classList.add('is-long');
+    }
+  }
+}
+
+if (announcementTitleInput) {
+  announcementTitleInput.addEventListener('input', updateAnnouncementPreview);
+}
+announcementContent.addEventListener('input', updateAnnouncementPreview);
 announcementForm.addEventListener('submit', async (event) => {
   event.preventDefault();
   announcementStatus.hidden = true;
@@ -1635,7 +2148,7 @@ announcementForm.addEventListener('submit', async (event) => {
     const result = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(result.message || `HTTP ${response.status}`);
     announcementForm.reset();
-    byId('announcement-count').textContent = '0 / 2000';
+    updateAnnouncementPreview();
     showAnnouncementStatus(`公告 #${result.id} 已发布`);
     await loadAnnouncements();
   } catch (error) {
@@ -1690,6 +2203,83 @@ announcementEditForm.addEventListener('submit', async (event) => {
   }
 });
 
+function initTrendModeEvents() {
+  const tabs = document.querySelectorAll('#trend-mode-tabs .segmented-tab');
+  tabs.forEach((tab) => {
+    tab.addEventListener('click', () => {
+      const nextMode = tab.dataset.mode || 'calls';
+      if (nextMode === activeTrendMode) return;
+      activeTrendMode = nextMode;
+      tabs.forEach((btn) => {
+        const isActive = btn === tab;
+        btn.classList.toggle('active', isActive);
+        btn.setAttribute('aria-selected', String(isActive));
+      });
+      renderTrend(lastTrendRows);
+    });
+  });
+}
+
+function initRecentTableEvents() {
+  const onFilterChange = () => {
+    recentPage = 1;
+    renderFilteredRecent();
+  };
+  ['recent-search', 'recent-mode-filter', 'recent-version-filter', 'recent-status-filter', 'recent-sort'].forEach((id) => {
+    const el = byId(id);
+    if (!el) return;
+    el.addEventListener(id === 'recent-search' ? 'input' : 'change', onFilterChange);
+  });
+  const prevBtn = byId('recent-prev-page');
+  const nextBtn = byId('recent-next-page');
+  if (prevBtn) {
+    prevBtn.addEventListener('click', () => {
+      if (recentPage > 1) {
+        recentPage -= 1;
+        renderFilteredRecent();
+      }
+    });
+  }
+  if (nextBtn) {
+    nextBtn.addEventListener('click', () => {
+      recentPage += 1;
+      renderFilteredRecent();
+    });
+  }
+  const exportBtn = byId('recent-export-csv');
+  if (exportBtn) {
+    exportBtn.addEventListener('click', exportRecentCsv);
+  }
+}
+
+function initScrollSpy() {
+  const navLinks = [...document.querySelectorAll('.section-nav a[data-section]')];
+  if (!navLinks.length) return;
+  const setActive = (sectionId) => {
+    navLinks.forEach((link) => {
+      link.classList.toggle('is-active', link.dataset.section === sectionId);
+    });
+  };
+  navLinks.forEach((link) => {
+    link.addEventListener('click', () => setActive(link.dataset.section));
+  });
+  if (typeof IntersectionObserver !== 'function') return;
+  const sections = navLinks
+    .map((link) => byId(link.dataset.section))
+    .filter(Boolean);
+  if (!sections.length) return;
+  const observer = new IntersectionObserver(
+    (entries) => {
+      const visible = entries
+        .filter((entry) => entry.isIntersecting)
+        .sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top);
+      if (visible.length) setActive(visible[0].target.id);
+    },
+    { rootMargin: '-20% 0px -65% 0px', threshold: 0 },
+  );
+  sections.forEach((section) => observer.observe(section));
+}
+
 byId('range').addEventListener('change', () => {
   load();
 });
@@ -1705,10 +2295,15 @@ byId('map-metric').addEventListener('change', renderMap);
 if (byId('map-range')) byId('map-range').addEventListener('change', onMapRangeChange);
 if (byId('map-single-date')) byId('map-single-date').addEventListener('change', refreshMapOrTrack);
 if (byId('map-date-apply')) byId('map-date-apply').addEventListener('click', refreshMapOrTrack);
-if (byId('track-exit-btn')) byId('track-exit-btn').addEventListener('click', exitDeviceTrack);
+if (byId('map-reset-view')) byId('map-reset-view').addEventListener('click', resetMapToNationalView);
+if (byId('track-exit-btn')) byId('track-exit-btn').addEventListener('click', () => exitDeviceTrack());
+initTrendModeEvents();
+initRecentTableEvents();
+initScrollSpy();
 initDeviceSearchEvents();
 initTrackPanelEvents();
 initDistributionMap();
+updateAnnouncementPreview();
 load();
 loadAnnouncements().catch((error) => {
   announcementStatus.textContent = error.message;

@@ -338,15 +338,48 @@ class TelemetryServerTest(unittest.TestCase):
             self.assertEqual(1, dashboard["metrics"]["activeToday"])
             self.assertEqual(1, dashboard["metrics"]["observedInstallations"])
             self.assertEqual(4, dashboard["metrics"]["callCount"])
+            self.assertEqual(4, dashboard["metrics"]["callsToday"])
+            self.assertEqual(2, dashboard["metrics"]["connectedToday"])
+            self.assertEqual(1, dashboard["metrics"]["locatedDevices"])
+            self.assertEqual("0.6.6", dashboard["metrics"]["latestVersion"])
+            self.assertEqual(1, dashboard["metrics"]["latestVersionDevices"])
+            self.assertAlmostEqual(1.0, dashboard["metrics"]["latestVersionRate"])
+            self.assertIn("not_connected", dashboard["trend"][-1])
+            self.assertEqual(1, dashboard["trend"][-1]["not_connected"])
             self.assertEqual("203.0.113.*", dashboard["recent"][0]["ip_masked"])
             self.assertEqual("203.0.113.89", dashboard["recent"][0]["ip_address"])
             self.assertEqual("未知", dashboard["recent"][0]["ip_region"])
             self.assertEqual("未知", dashboard["recent"][0]["ip_isp"])
+            self.assertEqual(4, dashboard["recent"][0]["call_count"])
+            self.assertTrue(dashboard["recent"][0]["has_location"])
+            self.assertEqual(1, dashboard["recent"][0]["active_days"])
             self.assertNotIn(report["anonymousId"], str(dashboard))
+
+            # Same device reporting on a previous day is deduplicated to 1 recent row with active_days=2
+            yesterday = (dt.datetime.now(dt.timezone.utc).date() - dt.timedelta(days=1)).isoformat()
+            prev_report = payload()
+            prev_report["date"] = yesterday
+            prev_report["dailyMetrics"] = [{
+                "date": yesterday,
+                "mode": "offline",
+                "callCount": 3,
+                "connectedCount": 1,
+                "notConnectedCount": 2,
+                "unknownCount": 0,
+                "totalDurationSeconds": 45,
+            }]
+            prev_report["locations"] = []
+            database.ingest(validate_payload(prev_report), "203.0.113.89", "CN")
+            dedup_dashboard = database.dashboard(30)
+            self.assertEqual(1, len(dedup_dashboard["recent"]))
+            self.assertEqual(2, dedup_dashboard["recent"][0]["active_days"])
+            self.assertEqual(7, dedup_dashboard["recent"][0]["call_count"])
+            self.assertEqual(3, dedup_dashboard["metrics"]["callsYesterday"])
+            self.assertEqual(1, dedup_dashboard["metrics"]["activeYesterday"])
             map_devices = database.map_data(30, 14, (120, 30, 123, 33))
             self.assertEqual("devices", map_devices["mode"])
             self.assertEqual(1, len(map_devices["items"]))
-            self.assertEqual(4, map_devices["items"][0]["calls"])
+            self.assertEqual(7, map_devices["items"][0]["calls"])
             self.assertEqual(1, map_devices["items"][0]["devices"])
 
             second = payload("5f3094e4-439a-49f7-a3a6-8af0f86c5c22")
@@ -357,7 +390,7 @@ class TelemetryServerTest(unittest.TestCase):
             self.assertEqual("clusters", clusters["mode"])
             self.assertEqual(1, len(clusters["items"]))
             self.assertEqual(2, clusters["items"][0]["devices"])
-            self.assertEqual(8, clusters["items"][0]["calls"])
+            self.assertEqual(11, clusters["items"][0]["calls"])
 
             with database.connection() as stored:
                 location_count = stored.execute(
@@ -567,6 +600,12 @@ class TelemetryServerTest(unittest.TestCase):
                 self.assertEqual(200, status)
                 self.assertIn(b"webrd02.is.autonavi.com", dashboard)
                 self.assertIn("高德地图".encode(), dashboard)
+                js_ver_match = re.search(rb'/assets/dashboard\.js\?v=([a-f0-9]{8})', dashboard)
+                self.assertIsNotNone(js_ver_match)
+                js_ver = js_ver_match.group(1).decode()
+                status, ver_headers, _ = request("GET", f"/assets/dashboard.js?v={js_ver}")
+                self.assertEqual(200, status)
+                self.assertIn("immutable", ver_headers["cache-control"])
                 csrf_match = re.search(rb'name="csrf" value="([a-f0-9]+)"', dashboard)
                 self.assertIsNotNone(csrf_match)
                 csrf = csrf_match.group(1).decode()

@@ -10,17 +10,18 @@
 </head>
 <body>
   <header class="topbar">
+    <div id="top-progress" class="top-progress" hidden aria-hidden="true"></div>
     <div class="topbar-inner">
       <div class="brand-block">
         <span class="brand-symbol" aria-hidden="true">PC</span>
         <div>
-          <p class="eyebrow">Project Call Center</p>
+          <p class="eyebrow">Project Call Center · Telemetry</p>
           <h1>外呼运营统计</h1>
         </div>
       </div>
       <div class="header-actions">
         <div class="range-control">
-          <label for="range">数据范围</label>
+          <label for="range">统计窗口</label>
           <select id="range" aria-label="统计时间范围">
             <option value="7">近 7 天</option>
             <option value="30" selected>近 30 天</option>
@@ -40,36 +41,55 @@
     </div>
   </header>
 
-  <main class="dashboard">
-    <div class="dashboard-toolbar">
+  <div class="subnav-shell">
+    <div class="subnav-inner">
       <nav class="section-nav" aria-label="页面导航">
-        <a href="#overview">运营概览</a>
-        <a href="#map-section">地理分布</a>
-        <a href="#announcements-section">终端公告</a>
-        <a href="#distribution">终端分布</a>
-        <a href="#recent-section">活跃明细</a>
+        <a href="#overview" class="is-active" data-section="overview">运营概览</a>
+        <a href="#map-section" data-section="map-section">地理分布</a>
+        <a href="#announcements-section" data-section="announcements-section">终端公告</a>
+        <a href="#distribution" data-section="distribution">终端分布</a>
+        <a href="#recent-section" data-section="recent-section">活跃设备</a>
       </nav>
-      <p id="notice" class="notice"></p>
+      <div class="subnav-meta">
+        <span id="retention-badge" class="meta-pill" hidden></span>
+        <span id="updated-at" class="updated-at"></span>
+      </div>
     </div>
-    <p id="error" class="page-error" hidden></p>
+  </div>
+
+  <main class="dashboard">
+    <div class="notice-strip">
+      <p id="notice" class="notice"></p>
+      <p id="retention-warning" class="retention-warning" hidden></p>
+    </div>
+    <p id="error" class="page-error" role="alert" hidden></p>
 
     <section id="overview" class="workspace-section" aria-labelledby="overview-title">
       <div class="workspace-heading">
         <div>
           <p class="section-kicker">Overview</p>
           <h2 id="overview-title">运营概览</h2>
-          <p>核心数据与外呼表现</p>
+          <p>实时活跃趋势、今日外呼表现、版本升级进度与核心转化指标</p>
         </div>
-        <span id="updated-at" class="updated-at"></span>
       </div>
       <div id="metrics" class="metrics-grid" aria-label="核心指标"></div>
 
       <article class="dashboard-panel trend-panel">
-        <div class="panel-heading">
-          <div><h3>每日趋势</h3><p>外呼总量与接通量按日汇总</p></div>
-          <div class="chart-legend" aria-label="图表图例">
-            <span><i class="legend-swatch total"></i>外呼总量</span>
-            <span><i class="legend-swatch connected"></i>接通量</span>
+        <div class="panel-heading trend-heading">
+          <div>
+            <h3>每日趋势</h3>
+            <p id="trend-hint">点击任意日期柱可联动下方地图查看当天设备分布</p>
+          </div>
+          <div class="trend-controls">
+            <div id="trend-mode-tabs" class="segmented-tabs" role="tablist" aria-label="趋势图指标切换">
+              <button type="button" class="segmented-tab active" role="tab" aria-selected="true" data-mode="calls">外呼与接通</button>
+              <button type="button" class="segmented-tab" role="tab" aria-selected="false" data-mode="installations">日活设备</button>
+              <button type="button" class="segmented-tab" role="tab" aria-selected="false" data-mode="rate">接通率</button>
+            </div>
+            <div id="trend-legend" class="chart-legend" aria-label="图表图例">
+              <span><i class="legend-swatch total"></i>外呼总量</span>
+              <span><i class="legend-swatch connected"></i>接通量</span>
+            </div>
           </div>
         </div>
         <div id="trend" class="trend-chart" role="group" aria-label="每日外呼趋势"></div>
@@ -79,80 +99,84 @@
     <section id="map-section" class="workspace-section" aria-labelledby="map-title">
       <div class="workspace-heading">
         <div>
-          <p class="section-kicker">Location</p>
+          <p class="section-kicker">Location Intelligence</p>
           <h2 id="map-title">设备地理分布</h2>
-          <p>位置为所选时段内每台设备最近一次采集结果，外呼指标按该时段汇总</p>
+          <p>展示所选时段内每台设备最近一次首呼定位，支持按安装标识检索与按日打卡轨迹回溯</p>
         </div>
         <span id="map-summary" class="section-summary">正在读取位置</span>
       </div>
       <article class="dashboard-panel map-panel">
         <div class="map-toolbar">
-          <div class="map-toolbar-group">
-            <label for="map-range">时间范围</label>
-            <select id="map-range" aria-label="地图时间范围">
-              <option value="today">今天 (实时)</option>
-              <option value="yesterday">昨天</option>
-              <option value="single">指定某一天</option>
-              <option value="7">近 7 天</option>
-              <option value="30" selected>近 30 天</option>
-              <option value="90">近 90 天</option>
-              <option value="custom">自定义区间</option>
-            </select>
-          </div>
-          <div id="map-date-picker-wrap" class="map-date-picker-wrap" hidden>
-            <div id="map-single-date-box" class="map-date-box" hidden>
-              <input type="date" id="map-single-date" class="map-date-input" aria-label="选择指定日期">
+          <div class="map-toolbar-left">
+            <div class="map-toolbar-group">
+              <label for="map-range">时间</label>
+              <select id="map-range" aria-label="地图时间范围">
+                <option value="today">今天 (实时)</option>
+                <option value="yesterday">昨天</option>
+                <option value="single">指定某一天</option>
+                <option value="7">近 7 天</option>
+                <option value="30" selected>近 30 天</option>
+                <option value="90">近 90 天</option>
+                <option value="custom">自定义区间</option>
+              </select>
             </div>
-            <div id="map-custom-date-box" class="map-date-box" hidden>
-              <input type="date" id="map-start-date" class="map-date-input" aria-label="起始日期">
-              <span class="map-date-sep">至</span>
-              <input type="date" id="map-end-date" class="map-date-input" aria-label="结束日期">
-              <button type="button" id="map-date-apply" class="map-apply-btn">应用</button>
+            <div id="map-date-picker-wrap" class="map-date-picker-wrap" hidden>
+              <div id="map-single-date-box" class="map-date-box" hidden>
+                <input type="date" id="map-single-date" class="map-date-input" aria-label="选择指定日期">
+              </div>
+              <div id="map-custom-date-box" class="map-date-box" hidden>
+                <input type="date" id="map-start-date" class="map-date-input" aria-label="起始日期">
+                <span class="map-date-sep">至</span>
+                <input type="date" id="map-end-date" class="map-date-input" aria-label="结束日期">
+                <button type="button" id="map-date-apply" class="map-apply-btn">应用</button>
+              </div>
+            </div>
+            <div class="map-toolbar-group">
+              <label for="map-metric">指标</label>
+              <select id="map-metric" aria-label="地图指标">
+                <option value="devices" selected>活跃终端数</option>
+                <option value="calls">外呼量</option>
+                <option value="connected">接通量</option>
+                <option value="notConnected">未接通量</option>
+                <option value="connectionRate">接通率</option>
+                <option value="totalDurationSeconds">总通话时长</option>
+                <option value="averageDurationSeconds">平均通话时长</option>
+              </select>
             </div>
           </div>
-          <div class="map-toolbar-group">
-            <label for="map-metric">地图指标</label>
-            <select id="map-metric" aria-label="地图指标">
-              <option value="devices" selected>活跃终端数</option>
-              <option value="calls">外呼量</option>
-              <option value="connected">接通量</option>
-              <option value="notConnected">未接通量</option>
-              <option value="connectionRate">接通率</option>
-              <option value="totalDurationSeconds">总通话时长</option>
-              <option value="averageDurationSeconds">平均通话时长</option>
-            </select>
+          <div class="map-toolbar-right">
+            <form id="map-device-search-form" class="map-toolbar-group map-device-search" autocomplete="off">
+              <label for="map-device-search">设备定位</label>
+              <div class="map-search-input-wrap">
+                <input
+                  type="search"
+                  id="map-device-search"
+                  class="map-search-input"
+                  placeholder="输入安装标识（4~10 位）"
+                  maxlength="64"
+                  spellcheck="false"
+                  aria-label="按安装标识查询设备定位"
+                >
+                <button
+                  type="button"
+                  id="map-device-clear"
+                  class="map-search-clear"
+                  title="清空设备查询"
+                  aria-label="清空设备查询"
+                  hidden
+                >×</button>
+                <div
+                  id="map-search-results"
+                  class="map-search-results"
+                  role="listbox"
+                  aria-label="匹配的设备候选"
+                  hidden
+                ></div>
+              </div>
+              <button type="submit" id="map-device-search-btn" class="map-apply-btn">定位</button>
+            </form>
+            <button type="button" id="map-reset-view" class="secondary map-reset-btn" title="恢复全国默认视野">全国视野</button>
           </div>
-          <form id="map-device-search-form" class="map-toolbar-group map-device-search" autocomplete="off">
-            <label for="map-device-search">设备查询</label>
-            <div class="map-search-input-wrap">
-              <input
-                type="search"
-                id="map-device-search"
-                class="map-search-input"
-                placeholder="输入安装标识（4~10 位）"
-                maxlength="64"
-                spellcheck="false"
-                aria-label="按安装标识查询设备定位"
-              >
-              <button
-                type="button"
-                id="map-device-clear"
-                class="map-search-clear"
-                title="清空设备查询"
-                aria-label="清空设备查询"
-                hidden
-              >×</button>
-              <div
-                id="map-search-results"
-                class="map-search-results"
-                role="listbox"
-                aria-label="匹配的设备候选"
-                hidden
-              ></div>
-            </div>
-            <button type="submit" id="map-device-search-btn" class="map-apply-btn">定位</button>
-          </form>
-          <span id="map-status" class="map-status" aria-live="polite"></span>
         </div>
         <div class="map-stage">
           <div
@@ -174,10 +198,13 @@
                     <button type="button" class="track-pill" data-days="90">近90天</button>
                   </div>
                 </div>
-                <h4 id="track-title" class="track-title">设备轨迹</h4>
+                <div class="track-title-row">
+                  <h4 id="track-title" class="track-title">设备轨迹</h4>
+                  <button type="button" id="track-copy-id" class="track-copy-btn" title="复制安装标识">复制</button>
+                </div>
                 <span id="track-range-text" class="track-range-text"></span>
               </div>
-              <button type="button" id="track-exit-btn" class="track-exit-btn" title="退出轨迹视图并返回设备分布">✕ 退出轨迹</button>
+              <button type="button" id="track-exit-btn" class="track-exit-btn" title="退出轨迹视图并恢复原视野">✕ 退出</button>
             </div>
             <div id="track-device-meta" class="track-device-meta" hidden></div>
             <div id="track-summary" class="track-summary-grid"></div>
@@ -185,7 +212,10 @@
           </div>
         </div>
         <p id="map-error" class="map-error" role="alert" hidden></p>
-        <p class="map-note">缩小地图查看区域聚合，放大至街区级别查看匿名设备点；也可直接输入安装标识编码或点击下方“最近活跃安装”列表中的标识一键定位并查看按日打卡轨迹。</p>
+        <div class="map-footer-bar">
+          <p class="map-note">缩小查看区域聚合，放大至街区查看单台设备；支持直接输入安装标识或从下方「活跃设备」列表一键定位。</p>
+          <span id="map-status" class="map-status" aria-live="polite"></span>
+        </div>
       </article>
     </section>
 
@@ -194,32 +224,49 @@
         <div>
           <p class="section-kicker">Broadcast</p>
           <h2 id="announcements-title">终端公告</h2>
-          <p>当前公告会在终端下次冷启动时展示</p>
+          <p>当前公告会在终端下次冷启动时弹出，支持编辑与实时预览手机端排版效果</p>
         </div>
         <span id="announcement-summary" class="section-summary">正在读取公告</span>
       </div>
       <div class="announcement-layout">
         <article class="dashboard-panel announcement-composer">
           <div class="panel-heading">
-            <div><h3>发布公告</h3><p>标题和正文将原样展示在终端</p></div>
+            <div><h3>发布公告</h3><p>标题和正文将原样展示在终端弹窗</p></div>
             <span class="delivery-badge">强制阅读 10 秒</span>
           </div>
           <form id="announcement-form" class="announcement-form">
             <input type="hidden" name="csrf" value="__CSRF_TOKEN__">
             <label for="announcement-title">公告标题</label>
-            <input id="announcement-title" name="title" maxlength="80" required placeholder="例如：系统维护通知">
+            <input id="announcement-title" name="title" maxlength="80" required placeholder="例如：版本更新说明（v0.7.7）">
             <label for="announcement-content">公告正文</label>
-            <textarea id="announcement-content" name="content" maxlength="2000" rows="7" required placeholder="请输入需要所有终端阅读的公告内容"></textarea>
+            <textarea id="announcement-content" name="content" maxlength="2000" rows="6" required placeholder="建议精简在 120 字以内，便于员工在手机端一屏读完"></textarea>
             <div class="form-footer">
-              <span id="announcement-count" class="character-count">0 / 2000</span>
+              <div class="composer-meta">
+                <span id="announcement-count" class="character-count">0 / 2000</span>
+                <span id="announcement-length-badge" class="length-badge">建议 ≤ 120 字</span>
+              </div>
               <button id="announcement-submit" type="submit">发布新公告</button>
             </div>
             <p id="announcement-status" class="form-status" aria-live="polite" hidden></p>
           </form>
+          <div class="phone-preview-shell" aria-label="手机端弹窗预览">
+            <div class="phone-preview-label">
+              <span>手机端弹窗预览</span>
+              <span class="phone-preview-sub">实际冷启动样式参考</span>
+            </div>
+            <div class="phone-mockup">
+              <div class="phone-dialog">
+                <span class="phone-dialog-kicker">系统公告</span>
+                <h4 id="announcement-preview-title" class="phone-dialog-title">公告标题预览</h4>
+                <p id="announcement-preview-content" class="phone-dialog-body is-placeholder">输入正文后，这里将实时模拟手机端换行与阅读高度。</p>
+                <div class="phone-dialog-cta">我已知晓（10s）</div>
+              </div>
+            </div>
+          </div>
         </article>
         <article class="dashboard-panel announcement-history">
           <div class="panel-heading">
-            <div><h3>发布记录</h3><p>当前公告与最近历史</p></div>
+            <div><h3>发布记录</h3><p>当前生效公告与历史修订记录</p></div>
           </div>
           <div id="announcements" class="announcement-list" role="list"></div>
         </article>
@@ -231,26 +278,24 @@
         <div>
           <p class="section-kicker">Distribution</p>
           <h2 id="distribution-title">终端分布</h2>
-          <p>所选时段内的活跃安装构成</p>
+          <p>所选时段内活跃安装的软件版本、网络归属与使用构成（按设备去重）</p>
         </div>
+        <span id="distribution-retention-note" class="section-summary" hidden></span>
       </div>
       <div class="split-grid">
         <article class="dashboard-panel dimension-panel">
-          <div class="panel-heading"><div><h3>版本与设备</h3><p>APP 与 Android 系统版本</p></div></div>
+          <div class="panel-heading"><div><h3>版本与系统</h3><p>APP 版本升级与 Android API</p></div></div>
           <div class="dimension-group"><span class="dimension-label">APP 版本</span><div id="versions" class="bar-list"></div></div>
           <div class="dimension-group"><span class="dimension-label">Android API</span><div id="android" class="bar-list"></div></div>
         </article>
         <article class="dashboard-panel dimension-panel">
-          <div class="panel-heading"><div><h3>IP 归属地与运营商</h3><p>来源 IP 地理归属与网络运营商</p></div></div>
-          <div class="dimension-group"><span class="dimension-label">IP 归属地</span><div id="ip-regions" class="bar-list"></div></div>
+          <div class="panel-heading"><div><h3>归属地与运营商</h3><p>融合定位与网段学习后的网络分布</p></div></div>
+          <div class="dimension-group"><span class="dimension-label">设备归属地</span><div id="ip-regions" class="bar-list"></div></div>
           <div class="dimension-group"><span class="dimension-label">IP 运营商</span><div id="ip-isps" class="bar-list"></div></div>
         </article>
         <article class="dashboard-panel dimension-panel">
-          <div class="panel-heading"><div><h3>使用模式</h3><p>在线与离线工作方式</p></div></div>
-          <div class="dimension-group"><span class="dimension-label">模式</span><div id="modes" class="bar-list"></div></div>
-        </article>
-        <article class="dashboard-panel dimension-panel">
-          <div class="panel-heading"><div><h3>地区概览</h3><p>国家与时区估算</p></div></div>
+          <div class="panel-heading"><div><h3>模式与地区</h3><p>离线 / 在线模式与基础地区信息</p></div></div>
+          <div class="dimension-group"><span class="dimension-label">使用模式</span><div id="modes" class="bar-list"></div></div>
           <div class="dimension-group"><span class="dimension-label">国家或地区</span><div id="countries" class="bar-list"></div></div>
           <div class="dimension-group"><span class="dimension-label">时区</span><div id="timezones" class="bar-list"></div></div>
         </article>
@@ -260,17 +305,71 @@
     <section id="recent-section" class="workspace-section" aria-labelledby="recent-title">
       <div class="workspace-heading">
         <div>
-          <p class="section-kicker">Activity</p>
-          <h2 id="recent-title">最近活跃安装</h2>
-          <p>随机标识已脱敏，点击安装标识可直接跳转地图定位，明细按保留周期自动清理</p>
+          <p class="section-kicker">Devices</p>
+          <h2 id="recent-title">最近活跃设备</h2>
+          <p>按设备去重展示每台终端最近状态与时段外呼表现，点击安装标识可直接跳转地图定位</p>
         </div>
+        <span id="recent-count" class="section-summary"></span>
       </div>
       <div class="dashboard-panel table-panel">
+        <div class="table-toolbar">
+          <div class="table-toolbar-filters">
+            <input
+              type="search"
+              id="recent-search"
+              class="table-search-input"
+              placeholder="搜索安装标识 / IP / 城市 / 运营商..."
+              aria-label="筛选活跃设备"
+            >
+            <select id="recent-mode-filter" class="table-filter-select" aria-label="按模式筛选">
+              <option value="all">全部模式</option>
+              <option value="offline">离线模式</option>
+              <option value="online">在线模式</option>
+            </select>
+            <select id="recent-version-filter" class="table-filter-select" aria-label="按版本筛选">
+              <option value="all">全部版本</option>
+            </select>
+            <select id="recent-status-filter" class="table-filter-select" aria-label="按定位状态筛选">
+              <option value="all">全部定位</option>
+              <option value="located">已有定位</option>
+              <option value="unlocated">暂无定位</option>
+              <option value="mismatch">定位不符</option>
+            </select>
+            <select id="recent-sort" class="table-filter-select" aria-label="排序方式">
+              <option value="last_seen">按最后活跃</option>
+              <option value="calls">按外呼量降序</option>
+              <option value="rate">按接通率降序</option>
+            </select>
+          </div>
+          <div class="table-toolbar-actions">
+            <button type="button" id="recent-export-csv" class="secondary table-export-btn">导出 CSV</button>
+          </div>
+        </div>
         <div class="table-wrap">
           <table class="data-table recent-table">
-          <thead><tr><th>最后活跃</th><th>安装标识</th><th>模式</th><th>APP</th><th>Android</th><th>国家/时区</th><th>IP 地址</th><th>IP 归属地</th><th>IP 运营商</th></tr></thead>
-          <tbody id="recent"></tbody>
+            <thead>
+              <tr>
+                <th>最后活跃</th>
+                <th>安装标识</th>
+                <th>模式</th>
+                <th>时段外呼</th>
+                <th>APP</th>
+                <th>Android</th>
+                <th>国家/时区</th>
+                <th>IP 地址</th>
+                <th>归属地</th>
+                <th>运营商</th>
+              </tr>
+            </thead>
+            <tbody id="recent"></tbody>
           </table>
+        </div>
+        <div id="recent-pagination" class="table-pagination" hidden>
+          <span id="recent-page-info" class="table-page-info"></span>
+          <div class="table-page-controls">
+            <button type="button" id="recent-prev-page" class="secondary table-page-btn">上一页</button>
+            <button type="button" id="recent-next-page" class="secondary table-page-btn">下一页</button>
+          </div>
         </div>
       </div>
     </section>

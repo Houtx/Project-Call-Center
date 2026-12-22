@@ -69,6 +69,17 @@ def iso_timestamp(value: dt.datetime | None = None) -> str:
     return (value or utc_now()).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
+def _version_sort_key(version: str) -> tuple[tuple[int, int, str], ...]:
+    parts = re.split(r"[._+-]+", version.strip())
+    result: list[tuple[int, int, str]] = []
+    for part in parts:
+        if part.isdigit():
+            result.append((1, int(part), ""))
+        else:
+            result.append((0, 0, part.lower()))
+    return tuple(result)
+
+
 def parse_date(value: Any, field: str) -> str:
     if not isinstance(value, str):
         raise ValueError(f"{field} must be an ISO date")
@@ -1706,20 +1717,34 @@ class TelemetryDatabase:
 
     def dashboard(self, days: int) -> dict[str, Any]:
         today = utc_now().date()
-        start = (today - dt.timedelta(days=days - 1)).isoformat()
+        start_date_obj = today - dt.timedelta(days=days - 1)
+        start = start_date_obj.isoformat()
         today_text = today.isoformat()
+        yesterday_text = (today - dt.timedelta(days=1)).isoformat()
+        prev_start = (start_date_obj - dt.timedelta(days=days)).isoformat()
+        prev_end = (start_date_obj - dt.timedelta(days=1)).isoformat()
         with self.connection() as db:
             summary = db.execute(
                 """
                 SELECT
                   COUNT(DISTINCT CASE WHEN active_date = ? THEN install_hash END) AS active_today,
-                  COUNT(DISTINCT install_hash) AS active_range,
-                  COUNT(DISTINCT ip_hash) AS ip_count
+                  COUNT(DISTINCT CASE WHEN active_date = ? THEN install_hash END) AS active_yesterday,
+                  COUNT(DISTINCT CASE WHEN active_date >= ? THEN install_hash END) AS active_range,
+                  COUNT(DISTINCT CASE WHEN active_date >= ? THEN ip_hash END) AS ip_count,
+                  COUNT(DISTINCT CASE WHEN active_date BETWEEN ? AND ? THEN install_hash END) AS previous_active_range
                 FROM installation_days WHERE active_date >= ?
                 """,
-                (today_text, start),
+                (today_text, yesterday_text, start, start, prev_start, prev_end, min(prev_start, yesterday_text)),
             ).fetchone()
             all_time = db.execute("SELECT COUNT(*) AS value FROM installations").fetchone()
+            located_row = db.execute(
+                """
+                SELECT COUNT(DISTINCT install_hash) AS value
+                FROM installation_locations
+                WHERE location_date >= ?
+                """,
+                (start,),
+            ).fetchone()
             calls = db.execute(
                 """
                 SELECT COALESCE(SUM(call_count), 0) AS calls,
@@ -1731,21 +1756,25 @@ class TelemetryDatabase:
                 """,
                 (start,),
             ).fetchone()
-            denominator = calls["connected"] + calls["not_connected"]
-            call_count = calls["calls"]
-            metrics = {
-                "activeToday": summary["active_today"],
-                "activeRange": summary["active_range"],
-                "observedInstallations": all_time["value"],
-                "ipCount": summary["ip_count"],
-                "callCount": call_count,
-                "connectedCount": calls["connected"],
-                "notConnectedCount": calls["not_connected"],
-                "unknownCount": calls["unknown"],
-                "connectionRate": calls["connected"] / denominator if denominator else 0,
-                "totalDurationSeconds": calls["duration"],
-                "averageDurationSeconds": calls["duration"] / calls["connected"] if calls["connected"] else 0,
-            }
+            day_calls = db.execute(
+                """
+                SELECT
+                  COALESCE(SUM(CASE WHEN metric_date = ? THEN call_count ELSE 0 END), 0) AS calls_today,
+                  COALESCE(SUM(CASE WHEN metric_date = ? THEN connected_count ELSE 0 END), 0) AS connected_today,
+                  COALESCE(SUM(CASE WHEN metric_date = ? THEN call_count ELSE 0 END), 0) AS calls_yesterday
+                FROM daily_call_metrics WHERE metric_date IN (?, ?)
+                """,
+                (today_text, today_text, yesterday_text, today_text, yesterday_text),
+            ).fetchone()
+            prev_calls = db.execute(
+                """
+                SELECT COALESCE(SUM(call_count), 0) AS calls,
+                       COALESCE(SUM(connected_count), 0) AS connected,
+                       COALESCE(SUM(not_connected_count), 0) AS not_connected
+                FROM daily_call_metrics WHERE metric_date BETWEEN ? AND ?
+                """,
+                (prev_start, prev_end),
+            ).fetchone()
             trend_rows = db.execute(
                 """
                 WITH RECURSIVE dates(value) AS (
@@ -1754,11 +1783,21 @@ class TelemetryDatabase:
                     SELECT active_date, COUNT(DISTINCT install_hash) AS installations
                     FROM installation_days WHERE active_date >= ? GROUP BY active_date
                 ), calls AS (
-                    SELECT metric_date, SUM(call_count) AS call_count, SUM(connected_count) AS connected_count
+                    SELECT metric_date,
+                           SUM(call_count) AS call_count,
+                           SUM(connected_count) AS connected_count,
+                           SUM(not_connected_count) AS not_connected_count,
+                           SUM(unknown_count) AS unknown_count,
+                           SUM(total_duration_seconds) AS duration_seconds
                     FROM daily_call_metrics WHERE metric_date >= ? GROUP BY metric_date
                 )
-                SELECT dates.value AS date, COALESCE(active.installations, 0) AS installations,
-                       COALESCE(calls.call_count, 0) AS calls, COALESCE(calls.connected_count, 0) AS connected
+                SELECT dates.value AS date,
+                       COALESCE(active.installations, 0) AS installations,
+                       COALESCE(calls.call_count, 0) AS calls,
+                       COALESCE(calls.connected_count, 0) AS connected,
+                       COALESCE(calls.not_connected_count, 0) AS not_connected,
+                       COALESCE(calls.unknown_count, 0) AS unknown,
+                       COALESCE(calls.duration_seconds, 0) AS duration
                 FROM dates LEFT JOIN active ON active.active_date=dates.value
                            LEFT JOIN calls ON calls.metric_date=dates.value ORDER BY dates.value
                 """,
@@ -1788,33 +1827,125 @@ class TelemetryDatabase:
                 dimensions[name] = [dict(row) for row in rows]
             recent_rows = db.execute(
                 """
-                SELECT substr(install_hash, 1, 10) AS installation, install_hash AS device_key,
-                       last_seen_at, app_version, android_api, mode, locale, timezone, country_code,
-                       CASE WHEN ip_address != '' THEN ip_address ELSE ip_masked END AS ip_address,
-                       ip_masked,
-                       CASE WHEN ip_region != '' THEN ip_region ELSE '未知' END AS ip_region,
-                       location_region,
-                       CASE WHEN resolved_region != '' THEN resolved_region
-                            WHEN ip_region != '' THEN ip_region
+                WITH ranked AS (
+                    SELECT install_hash, active_date, last_seen_at, app_version,
+                           android_api, mode, locale, timezone, country_code,
+                           ip_address, ip_masked, ip_region, location_region,
+                           resolved_region, region_source, ip_isp,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY install_hash
+                               ORDER BY active_date DESC, last_seen_at DESC
+                           ) AS rn,
+                           COUNT(*) OVER (PARTITION BY install_hash) AS active_days
+                    FROM installation_days
+                    WHERE active_date >= ?
+                ),
+                dev_calls AS (
+                    SELECT install_hash,
+                           SUM(call_count) AS call_count,
+                           SUM(connected_count) AS connected_count,
+                           SUM(not_connected_count) AS not_connected_count,
+                           SUM(unknown_count) AS unknown_count,
+                           SUM(total_duration_seconds) AS total_duration_seconds
+                    FROM daily_call_metrics
+                    WHERE metric_date >= ?
+                    GROUP BY install_hash
+                ),
+                dev_locs AS (
+                    SELECT install_hash,
+                           COUNT(*) AS location_count,
+                           MAX(location_date) AS latest_location_date
+                    FROM installation_locations
+                    GROUP BY install_hash
+                )
+                SELECT substr(r.install_hash, 1, 10) AS installation,
+                       r.install_hash AS device_key,
+                       r.last_seen_at, r.app_version, r.android_api, r.mode,
+                       r.locale, r.timezone, r.country_code,
+                       CASE WHEN r.ip_address != '' THEN r.ip_address ELSE r.ip_masked END AS ip_address,
+                       r.ip_masked,
+                       CASE WHEN r.ip_region != '' THEN r.ip_region ELSE '未知' END AS ip_region,
+                       r.location_region,
+                       CASE WHEN r.resolved_region != '' THEN r.resolved_region
+                            WHEN r.ip_region != '' THEN r.ip_region
                             ELSE '未知' END AS resolved_region,
-                       CASE WHEN region_source != '' THEN region_source ELSE 'ip' END AS region_source,
-                       CASE WHEN ip_isp != '' THEN ip_isp ELSE '未知' END AS ip_isp
-                FROM installation_days WHERE active_date >= ?
-                ORDER BY last_seen_at DESC LIMIT 100
+                       CASE WHEN r.region_source != '' THEN r.region_source ELSE 'ip' END AS region_source,
+                       CASE WHEN r.ip_isp != '' THEN r.ip_isp ELSE '未知' END AS ip_isp,
+                       r.active_days,
+                       COALESCE(c.call_count, 0) AS call_count,
+                       COALESCE(c.connected_count, 0) AS connected_count,
+                       COALESCE(c.not_connected_count, 0) AS not_connected_count,
+                       COALESCE(c.unknown_count, 0) AS unknown_count,
+                       COALESCE(c.total_duration_seconds, 0) AS total_duration_seconds,
+                       COALESCE(l.location_count, 0) AS location_count,
+                       l.latest_location_date
+                FROM ranked r
+                LEFT JOIN dev_calls c ON c.install_hash = r.install_hash
+                LEFT JOIN dev_locs l ON l.install_hash = r.install_hash
+                WHERE r.rn = 1
+                ORDER BY r.last_seen_at DESC
+                LIMIT 300
                 """,
-                (start,),
+                (start, start),
             ).fetchall()
         recent: list[dict[str, Any]] = []
+        mismatch_count = 0
         for row in recent_rows:
             item = dict(row)
-            item["location_mismatch"] = (
+            mismatch = (
                 not is_ipv6_text(item["ip_address"])
                 and bool(item["location_region"])
                 and not regions_match(item["ip_region"], item["location_region"])
             )
+            item["location_mismatch"] = mismatch
+            if mismatch:
+                mismatch_count += 1
+            c_conn = int(item["connected_count"] or 0)
+            c_not = int(item["not_connected_count"] or 0)
+            c_denom = c_conn + c_not
+            item["connection_rate"] = round(c_conn / c_denom, 4) if c_denom > 0 else 0.0
+            item["has_location"] = int(item["location_count"] or 0) > 0
             recent.append(item)
+
+        latest_version = ""
+        latest_version_devices = 0
+        if dimensions["versions"]:
+            best = max(dimensions["versions"], key=lambda v: _version_sort_key(str(v["label"])))
+            latest_version = str(best["label"])
+            latest_version_devices = int(best["value"] or 0)
+
+        denominator = calls["connected"] + calls["not_connected"]
+        call_count = calls["calls"]
+        prev_denom = prev_calls["connected"] + prev_calls["not_connected"]
+        active_range = int(summary["active_range"] or 0)
+        metrics = {
+            "activeToday": int(summary["active_today"] or 0),
+            "activeYesterday": int(summary["active_yesterday"] or 0),
+            "activeRange": active_range,
+            "previousActiveRange": int(summary["previous_active_range"] or 0),
+            "observedInstallations": int(all_time["value"] or 0),
+            "locatedDevices": int(located_row["value"] or 0),
+            "ipCount": int(summary["ip_count"] or 0),
+            "callCount": int(call_count or 0),
+            "callsToday": int(day_calls["calls_today"] or 0),
+            "connectedToday": int(day_calls["connected_today"] or 0),
+            "callsYesterday": int(day_calls["calls_yesterday"] or 0),
+            "previousCallCount": int(prev_calls["calls"] or 0),
+            "connectedCount": int(calls["connected"] or 0),
+            "notConnectedCount": int(calls["not_connected"] or 0),
+            "unknownCount": int(calls["unknown"] or 0),
+            "connectionRate": calls["connected"] / denominator if denominator else 0,
+            "previousConnectionRate": prev_calls["connected"] / prev_denom if prev_denom else 0,
+            "totalDurationSeconds": int(calls["duration"] or 0),
+            "averageDurationSeconds": calls["duration"] / calls["connected"] if calls["connected"] else 0,
+            "latestVersion": latest_version,
+            "latestVersionDevices": latest_version_devices,
+            "latestVersionRate": (latest_version_devices / active_range) if active_range > 0 else 0,
+            "mismatchCount": mismatch_count,
+        }
         return {
             "generatedAt": iso_timestamp(),
+            "serverDate": today_text,
             "rangeDays": days,
             "retentionDays": self.retention_days,
             "metrics": metrics,
@@ -1862,12 +1993,12 @@ class TelemetryHandler(BaseHTTPRequestHandler):
         candidates = [raw_header] if raw_header else []
         return select_preferred_ip(candidates, fallback=self.client_address[0])
 
-    def send_common_headers(self, content_type: str, length: int) -> None:
+    def send_common_headers(self, content_type: str, length: int, cache_control: str = "no-store") -> None:
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(length))
         if self.close_connection:
             self.send_header("Connection", "close")
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", cache_control)
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
@@ -1877,9 +2008,9 @@ class TelemetryHandler(BaseHTTPRequestHandler):
             "img-src 'self' data: https:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
         )
 
-    def respond(self, status: int, body: bytes, content_type: str) -> None:
+    def respond(self, status: int, body: bytes, content_type: str, cache_control: str = "no-store") -> None:
         self.send_response(status)
-        self.send_common_headers(content_type, len(body))
+        self.send_common_headers(content_type, len(body), cache_control=cache_control)
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
@@ -1989,7 +2120,7 @@ class TelemetryHandler(BaseHTTPRequestHandler):
                 return
             template = (self.app.config.static_dir / "login.html").read_text(encoding="utf-8")
             error_visible = "" if "error" in urllib.parse.parse_qs(path.query) else " hidden"
-            body = template.replace("__ERROR_HIDDEN__", error_visible).encode()
+            body = self.app.version_asset_urls(template).replace("__ERROR_HIDDEN__", error_visible).encode()
             self.respond(HTTPStatus.OK, body, "text/html; charset=utf-8")
             return
         if path.path == "/admin":
@@ -1999,7 +2130,8 @@ class TelemetryHandler(BaseHTTPRequestHandler):
                 return
             template = (self.app.config.static_dir / "dashboard.html").read_text(encoding="utf-8")
             body = (
-                template.replace("__CSRF_TOKEN__", html.escape(session[1], quote=True))
+                self.app.version_asset_urls(template)
+                .replace("__CSRF_TOKEN__", html.escape(session[1], quote=True))
                 .replace("__MAP_TILE_URL__", html.escape(self.app.config.map_tile_url, quote=True))
                 .replace("__MAP_ATTRIBUTION__", html.escape(self.app.config.map_attribution, quote=True))
                 .encode()
@@ -2142,14 +2274,16 @@ class TelemetryHandler(BaseHTTPRequestHandler):
             if name not in {"app.css", "dashboard.js", "qrcode.js", "leaflet.css", "leaflet.js"}:
                 self.respond(HTTPStatus.NOT_FOUND, b"not found\n", "text/plain; charset=utf-8")
                 return
-            self.serve_static(name)
+            query = urllib.parse.parse_qs(path.query)
+            version_param = query.get("v", [""])[0]
+            self.serve_static(name, version_param)
             return
         self.respond(HTTPStatus.NOT_FOUND, b"not found\n", "text/plain; charset=utf-8")
 
     def do_HEAD(self) -> None:
         self.do_GET()
 
-    def serve_static(self, name: str) -> None:
+    def serve_static(self, name: str, version_param: str = "") -> None:
         path = self.app.config.static_dir / name
         try:
             body = path.read_bytes()
@@ -2161,7 +2295,13 @@ class TelemetryHandler(BaseHTTPRequestHandler):
             ".css": "text/css; charset=utf-8",
             ".js": "text/javascript; charset=utf-8",
         }.get(path.suffix, "application/octet-stream")
-        self.respond(HTTPStatus.OK, body, content_type)
+        expected_version = self.app.asset_version(name)
+        cache_control = (
+            "public, max-age=31536000, immutable"
+            if version_param and expected_version and version_param == expected_version
+            else "no-store"
+        )
+        self.respond(HTTPStatus.OK, body, content_type, cache_control=cache_control)
 
     def do_POST(self) -> None:
         path = urllib.parse.urlsplit(self.path).path
@@ -2367,10 +2507,28 @@ class TelemetryServer(ThreadingHTTPServer):
                 city_geo=self.city_geo,
             )
             self.login_limiter = LoginLimiter()
+            self._asset_versions = self._compute_asset_versions()
             super().__init__((config.bind_host, config.bind_port), TelemetryHandler)
         except Exception:
             self.ip_geo.close()
             raise
+
+    def _compute_asset_versions(self) -> dict[str, str]:
+        versions: dict[str, str] = {}
+        for name in ("app.css", "dashboard.js", "qrcode.js", "leaflet.css", "leaflet.js"):
+            asset_path = self.config.static_dir / name
+            if asset_path.is_file():
+                versions[name] = hashlib.sha256(asset_path.read_bytes()).hexdigest()[:8]
+        return versions
+
+    def asset_version(self, name: str) -> str:
+        return self._asset_versions.get(name, "")
+
+    def version_asset_urls(self, html_text: str) -> str:
+        updated = html_text
+        for name, digest in self._asset_versions.items():
+            updated = updated.replace(f'"/assets/{name}"', f'"/assets/{name}?v={digest}"')
+        return updated
 
     def server_close(self) -> None:
         try:
