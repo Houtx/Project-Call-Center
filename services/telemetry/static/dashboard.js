@@ -479,7 +479,7 @@ const regionSourceLabels = {
   subnet_40: '网段学习 /40',
 };
 
-const RECENT_PAGE_SIZE = 20;
+const RECENT_PAGE_SIZE = 100;
 let allRecentRows = [];
 let recentPage = 1;
 let selectedRecentDeviceKey = null;
@@ -1036,6 +1036,8 @@ function getMapDateParams() {
 const deviceSearchPattern = /^[0-9a-f]{4,64}$/;
 const DEFAULT_MAP_CENTER = [35.0, 106.0];
 const DEFAULT_MAP_ZOOM = 4;
+const MAP_MIN_ZOOM = 3;
+const MAP_MAX_ZOOM = 18;
 let activeTrackInstallation = null;
 let activeTrackDisplayId = '';
 let activeTrackDays = '30';
@@ -1740,9 +1742,14 @@ function initDistributionMap() {
   const attribution = container.dataset.attribution.startsWith('__')
     ? '高德地图'
     : container.dataset.attribution;
-  distributionMap = globalThis.L.map(container, { preferCanvas: true, minZoom: 2, maxZoom: 20 })
+  distributionMap = globalThis.L.map(container, { preferCanvas: true, minZoom: MAP_MIN_ZOOM, maxZoom: MAP_MAX_ZOOM })
     .setView(DEFAULT_MAP_CENTER, DEFAULT_MAP_ZOOM);
-  globalThis.L.tileLayer(tileUrl, { attribution, maxZoom: 20 }).addTo(distributionMap);
+  globalThis.L.tileLayer(tileUrl, {
+    attribution,
+    minZoom: MAP_MIN_ZOOM,
+    maxZoom: MAP_MAX_ZOOM,
+    maxNativeZoom: MAP_MAX_ZOOM,
+  }).addTo(distributionMap);
   distributionLayer = globalThis.L.layerGroup().addTo(distributionMap);
   distributionMap.on('moveend', scheduleMapLoad);
   distributionMap.whenReady(loadMap);

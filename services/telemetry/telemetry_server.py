@@ -1884,7 +1884,7 @@ class TelemetryDatabase:
                 LEFT JOIN dev_locs l ON l.install_hash = r.install_hash
                 WHERE r.rn = 1
                 ORDER BY r.last_seen_at DESC
-                LIMIT 300
+                LIMIT 1000
                 """,
                 (start, start),
             ).fetchall()

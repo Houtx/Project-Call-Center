@@ -710,4 +710,43 @@ sortSelect.value = 'calls';
 sortSelect.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
 assert.match(document.querySelector('#recent tr:first-child').textContent, /mis3333333/);
 
+// Verify map zoom limits match Amap valid tile range [3, 18] via initDistributionMap and 100-row pagination
+let capturedMapOptions = null;
+let capturedTileOptions = null;
+dom.window.L = {
+  map: (_el, opts) => {
+    capturedMapOptions = opts;
+    const m = {
+      setView: () => m,
+      on: () => m,
+      whenReady: () => m,
+      getZoom: () => 4,
+      getBounds: () => ({ getWest: () => 100, getEast: () => 120, getSouth: () => 25, getNorth: () => 40 }),
+    };
+    return m;
+  },
+  tileLayer: (_url, opts) => {
+    capturedTileOptions = opts;
+    return { addTo: () => ({}) };
+  },
+  layerGroup: () => ({ addTo: () => ({ clearLayers: () => {} }) }),
+};
+dom.window.eval('initDistributionMap()');
+assert.equal(capturedMapOptions.minZoom, 3);
+assert.equal(capturedMapOptions.maxZoom, 18);
+assert.equal(capturedTileOptions.minZoom, 3);
+assert.equal(capturedTileOptions.maxZoom, 18);
+assert.equal(capturedTileOptions.maxNativeZoom, 18);
+
+const manyRows = Array.from({ length: 105 }, (_, i) => ({
+  ...badgeRows[0],
+  installation: `dev${String(i).padStart(7, '0')}`,
+  device_key: `dev${String(i).padStart(61, '0')}`,
+}));
+dom.window.eval(`renderRecent(${JSON.stringify(manyRows)})`);
+assert.equal(document.querySelectorAll('#recent tr').length, 100);
+assert.equal(document.querySelector('#recent-pagination').hidden, false);
+document.querySelector('#recent-next-page').click();
+assert.equal(document.querySelectorAll('#recent tr').length, 5);
+
 console.log('Dashboard DOM rendering passed');
