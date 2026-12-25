@@ -91,7 +91,7 @@ class UsageTelemetryPolicyTest {
     }
 
     @Test
-    fun `allows at most one attempt per UTC date`() {
+    fun `allows at most one attempt per local calendar date`() {
         assertFalse(
             UsageTelemetryPolicy.shouldAttempt(ENDPOINT, true, AppMode.ONLINE, TODAY, TODAY),
         )
@@ -104,6 +104,34 @@ class UsageTelemetryPolicyTest {
     fun `disabled endpoint never schedules an attempt`() {
         assertFalse(
             UsageTelemetryPolicy.shouldAttempt("", true, AppMode.ONLINE, TODAY, null),
+        )
+    }
+
+    @Test
+    fun `metrics upload throttle coalesces initial uploads and enforces cooldown`() {
+        val now = 1_000_000L
+        assertEquals(
+            UsageTelemetryUploadThrottlePolicy.DEFAULT_COALESCE_MILLIS,
+            UsageTelemetryUploadThrottlePolicy.delayBeforeUploadMillis(0L, now),
+        )
+        assertEquals(
+            UsageTelemetryUploadThrottlePolicy.DEFAULT_COALESCE_MILLIS,
+            UsageTelemetryUploadThrottlePolicy.delayBeforeUploadMillis(
+                now - UsageTelemetryUploadThrottlePolicy.DEFAULT_COOLDOWN_MILLIS,
+                now,
+            ),
+        )
+        assertEquals(
+            120_000L,
+            UsageTelemetryUploadThrottlePolicy.delayBeforeUploadMillis(now - 60_000L, now),
+        )
+        assertEquals(
+            UsageTelemetryUploadThrottlePolicy.DEFAULT_COALESCE_MILLIS,
+            UsageTelemetryUploadThrottlePolicy.delayBeforeUploadMillis(now - 178_000L, now),
+        )
+        assertEquals(
+            UsageTelemetryUploadThrottlePolicy.DEFAULT_COALESCE_MILLIS,
+            UsageTelemetryUploadThrottlePolicy.delayBeforeUploadMillis(now + 10_000L, now),
         )
     }
 

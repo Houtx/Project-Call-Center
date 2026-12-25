@@ -132,6 +132,21 @@ internal class UsageTelemetryStore(context: Context) :
     }
 
     @Synchronized
+    fun hasPendingData(): Boolean =
+        hasPendingRows("daily_metrics") || hasPendingRows("daily_locations")
+
+    private fun hasPendingRows(table: String): Boolean = readableDatabase.query(
+        table,
+        arrayOf("1"),
+        "revision > uploaded_revision",
+        null,
+        null,
+        null,
+        null,
+        "1",
+    ).use { it.moveToFirst() }
+
+    @Synchronized
     fun pendingMetrics(): List<UsageTelemetryMetricSnapshot> {
         val rows = readableDatabase.query(
             "daily_metrics",

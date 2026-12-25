@@ -20,6 +20,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -43,7 +44,6 @@ import java.time.Instant
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 import java.time.ZoneId
-import java.time.ZoneOffset
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.TimeUnit
@@ -90,13 +90,13 @@ internal object UsageTelemetryPolicy {
         endpoint: String,
         enabled: Boolean,
         mode: AppMode?,
-        utcDate: String,
+        localDate: String,
         lastAttemptDate: String?,
     ): Boolean = isValidEndpoint(endpoint) &&
         enabled &&
         mode != null &&
-        utcDate.isNotBlank() &&
-        utcDate != lastAttemptDate
+        localDate.isNotBlank() &&
+        localDate != lastAttemptDate
 
     fun initialEnabled(
         endpointAvailable: Boolean,
@@ -118,6 +118,23 @@ internal object UsageTelemetryPolicy {
 internal object UsageTelemetryDisablePolicy {
     fun isValid(password: String, date: LocalDate = LocalDate.now()): Boolean =
         password == date.format(DateTimeFormatter.BASIC_ISO_DATE)
+}
+
+internal object UsageTelemetryUploadThrottlePolicy {
+    fun delayBeforeUploadMillis(
+        lastUploadAttemptMillis: Long,
+        nowMillis: Long,
+        cooldownMillis: Long = DEFAULT_COOLDOWN_MILLIS,
+        coalesceMillis: Long = DEFAULT_COALESCE_MILLIS,
+    ): Long {
+        if (lastUploadAttemptMillis <= 0L) return coalesceMillis
+        val elapsed = nowMillis - lastUploadAttemptMillis
+        if (elapsed < 0L || elapsed >= cooldownMillis) return coalesceMillis
+        return (cooldownMillis - elapsed).coerceAtLeast(coalesceMillis)
+    }
+
+    const val DEFAULT_COOLDOWN_MILLIS = 3 * 60 * 1_000L
+    const val DEFAULT_COALESCE_MILLIS = 5 * 1_000L
 }
 
 internal object UsageTelemetryLocationPolicy {
@@ -173,6 +190,10 @@ class UsageTelemetry(
     private val locationManager by lazy { appContext.getSystemService(LocationManager::class.java) }
     private val uploadMutex = Mutex()
     private val locationCaptureMutex = Mutex()
+    private val scheduleLock = Any()
+    private var scheduledMetricsUploadJob: Job? = null
+    @Volatile
+    private var lastUploadAttemptMillis: Long = 0L
     private var telemetryScope: CoroutineScope? = null
     private var appMode: StateFlow<AppMode?>? = null
     val isAvailable: Boolean = UsageTelemetryPolicy.isValidEndpoint(normalizedEndpoint)
@@ -211,7 +232,13 @@ class UsageTelemetry(
 
     fun setEnabled(enabled: Boolean) {
         val accepted = isAvailable && enabled
-        if (!accepted) mutableEnabled.value = false
+        if (!accepted) {
+            mutableEnabled.value = false
+            synchronized(scheduleLock) {
+                scheduledMetricsUploadJob?.cancel()
+                scheduledMetricsUploadJob = null
+            }
+        }
         val persisted = preferences.edit()
             .putBoolean(ENABLED_KEY, accepted)
             .putInt(POLICY_VERSION_KEY, UsageTelemetryPolicy.CURRENT_POLICY_VERSION)
@@ -268,9 +295,45 @@ class UsageTelemetry(
         if (!mutableEnabled.value) return
         try {
             store.recordCall(eventId, mode, result, durationSeconds, startedAtMillis)
+            scheduleMetricsUpload()
         } catch (_: Exception) {
             // Statistics must never interrupt call settlement or queue progression.
         }
+    }
+
+    fun flushIfDue() {
+        if (!isAvailable || !mutableEnabled.value) return
+        val scope = telemetryScope ?: return
+        val selectedMode = appMode?.value ?: return
+        val localDate = LocalDate.now().toString()
+        val lastAttemptDate = synchronized(STORE_LOCK) {
+            preferences.getString(LAST_UPLOAD_DATE_KEY, null)
+        }
+        val needsImmediateUpload = UsageTelemetryPolicy.shouldAttempt(
+            endpoint = normalizedEndpoint,
+            enabled = mutableEnabled.value,
+            mode = selectedMode,
+            localDate = localDate,
+            lastAttemptDate = lastAttemptDate,
+        )
+        if (needsImmediateUpload) {
+            synchronized(scheduleLock) {
+                scheduledMetricsUploadJob?.cancel()
+                scheduledMetricsUploadJob = null
+            }
+            scope.launch {
+                if (mutableEnabled.value) {
+                    uploadIfDue(selectedMode)
+                }
+            }
+        } else if (runCatching { store.hasPendingData() }.getOrDefault(false)) {
+            scheduleMetricsUpload()
+        }
+    }
+
+    suspend fun uploadIfDueNow(mode: AppMode) {
+        if (!isAvailable || !mutableEnabled.value) return
+        uploadIfDue(mode)
     }
 
     fun start(scope: CoroutineScope, mode: StateFlow<AppMode?>): Job? {
@@ -278,6 +341,38 @@ class UsageTelemetry(
         telemetryScope = scope
         appMode = mode
         return scope.launchTelemetry(mode)
+    }
+
+    private fun scheduleMetricsUpload() {
+        if (!isAvailable || !mutableEnabled.value) return
+        val scope = telemetryScope ?: return
+        val selectedMode = appMode?.value ?: return
+        val jobToStart = synchronized(scheduleLock) {
+            if (scheduledMetricsUploadJob?.isActive == true) return
+            val delayMillis = UsageTelemetryUploadThrottlePolicy.delayBeforeUploadMillis(
+                lastUploadAttemptMillis = lastUploadAttemptMillis,
+                nowMillis = System.currentTimeMillis(),
+            )
+            lateinit var scheduledJob: Job
+            scheduledJob = scope.launch(start = CoroutineStart.LAZY) {
+                try {
+                    if (delayMillis > 0L) delay(delayMillis)
+                } finally {
+                    synchronized(scheduleLock) {
+                        if (scheduledMetricsUploadJob === scheduledJob) {
+                            scheduledMetricsUploadJob = null
+                        }
+                    }
+                }
+                val currentMode = appMode?.value ?: selectedMode
+                if (mutableEnabled.value) {
+                    uploadIfDue(currentMode)
+                }
+            }
+            scheduledMetricsUploadJob = scheduledJob
+            scheduledJob
+        }
+        jobToStart.start()
     }
 
     private fun CoroutineScope.launchTelemetry(mode: StateFlow<AppMode?>): Job =
@@ -290,7 +385,7 @@ class UsageTelemetry(
         }
 
     private suspend fun uploadIfDue(mode: AppMode) = uploadMutex.withLock {
-        val utcDate = LocalDate.now(ZoneOffset.UTC).toString()
+        val localDate = LocalDate.now().toString()
         val snapshot = synchronized(STORE_LOCK) {
             val lastAttemptDate = preferences.getString(LAST_UPLOAD_DATE_KEY, null)
             val metrics = store.pendingMetrics()
@@ -300,7 +395,7 @@ class UsageTelemetry(
                     endpoint = normalizedEndpoint,
                     enabled = mutableEnabled.value,
                     mode = mode,
-                    utcDate = utcDate,
+                    localDate = localDate,
                     lastAttemptDate = lastAttemptDate,
                 ) && metrics.isEmpty() && locations.isEmpty()
             ) {
@@ -314,7 +409,7 @@ class UsageTelemetry(
             UsageTelemetryUploadSnapshot(
                 payload = UsageTelemetryPayload(
                     anonymousId = anonymousId,
-                    date = utcDate,
+                    date = localDate,
                     appVersion = BuildConfig.VERSION_NAME,
                     androidApi = Build.VERSION.SDK_INT,
                     mode = mode.name.lowercase(),
@@ -329,6 +424,7 @@ class UsageTelemetry(
         }
 
         try {
+            lastUploadAttemptMillis = System.currentTimeMillis()
             val request = Request.Builder()
                 .url(normalizedEndpoint)
                 .post(gson.toJson(snapshot.payload).toRequestBody(JSON_MEDIA_TYPE))
@@ -338,7 +434,7 @@ class UsageTelemetry(
             }
             store.markUploaded(snapshot.metrics)
             store.markLocationsUploaded(snapshot.locations)
-            preferences.edit().putString(LAST_UPLOAD_DATE_KEY, utcDate).commit()
+            preferences.edit().putString(LAST_UPLOAD_DATE_KEY, localDate).commit()
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
@@ -493,7 +589,7 @@ class UsageTelemetry(
         const val ENABLED_ENDPOINT_KEY = "consent_endpoint"
         const val POLICY_VERSION_KEY = "policy_version"
         const val ANONYMOUS_ID_KEY = "anonymous_installation_id"
-        const val LAST_UPLOAD_DATE_KEY = "last_upload_utc_date"
+        const val LAST_UPLOAD_DATE_KEY = "last_upload_local_date"
         const val LOCATION_PERMISSION_REQUESTED_KEY = "location_permission_requested"
         const val LOCATION_PERMISSION_PROMPT_COUNT_KEY = "location_permission_prompt_count"
         const val LOCATION_PERMISSION_LAST_PROMPT_DATE_KEY = "location_permission_last_prompt_date"

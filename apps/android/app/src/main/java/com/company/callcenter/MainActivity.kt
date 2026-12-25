@@ -355,6 +355,7 @@ class MainActivity : ComponentActivity() {
                 AppMode.OFFLINE -> offlineViewModel.onReturnedToForeground()
                 null -> Unit
             }
+            appContainer.usageTelemetry.flushIfDue()
         } else if (appContainer.appModeStore.mode.value == AppMode.ONLINE) {
             viewModel.setHostForeground(true)
         }

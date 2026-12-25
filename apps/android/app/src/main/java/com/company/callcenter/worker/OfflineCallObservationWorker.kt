@@ -18,6 +18,7 @@ class OfflineCallObservationWorker(
             if (container.appModeStore.mode.value != AppMode.OFFLINE) return Result.success()
             val repository = container.offlineRepository
             repository.reconcilePending()
+            container.usageTelemetry.uploadIfDueNow(AppMode.OFFLINE)
             Result.success()
         } catch (cancelled: CancellationException) {
             throw cancelled

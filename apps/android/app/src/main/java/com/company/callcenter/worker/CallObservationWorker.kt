@@ -35,6 +35,7 @@ class CallObservationWorker(
             repository.refreshSession()
             if (container.appModeStore.mode.value != AppMode.ONLINE) return Result.success()
             repository.reconcilePending()
+            container.usageTelemetry.uploadIfDueNow(AppMode.ONLINE)
             if (container.appModeStore.mode.value != AppMode.ONLINE) return Result.success()
             repository.heartbeat()
             Result.success()
