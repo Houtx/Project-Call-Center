@@ -12,6 +12,7 @@ import threading
 import unittest
 import urllib.parse
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from city_geo import CityGeoResolver, format_china_city_region
 from ip_geo import (
@@ -25,10 +26,12 @@ from telemetry_server import (
     Config,
     TelemetryDatabase,
     TelemetryServer,
+    business_today,
     encode_password,
     ipv6_prefix,
     masked_ip,
     regions_match,
+    resolve_business_timezone,
     select_preferred_ip,
     validate_payload,
     validate_announcement,
@@ -127,10 +130,11 @@ def build_synthetic_xdb(path: Path, ip_version: int, entries: list[tuple[str, st
 
 
 def payload(identifier: str = "8d21d0ef-23ae-4df0-a090-6b7d44d4a111") -> dict:
-    now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+    now_utc = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+    today_iso = business_today().isoformat()
     return {
         "anonymousId": identifier,
-        "date": now.date().isoformat(),
+        "date": today_iso,
         "appVersion": "0.6.6",
         "androidApi": 35,
         "mode": "offline",
@@ -138,7 +142,7 @@ def payload(identifier: str = "8d21d0ef-23ae-4df0-a090-6b7d44d4a111") -> dict:
         "timezone": "Asia/Shanghai",
         "dailyMetrics": [
             {
-                "date": now.date().isoformat(),
+                "date": today_iso,
                 "mode": "offline",
                 "callCount": 4,
                 "connectedCount": 2,
@@ -149,11 +153,11 @@ def payload(identifier: str = "8d21d0ef-23ae-4df0-a090-6b7d44d4a111") -> dict:
         ],
         "locations": [
             {
-                "date": now.date().isoformat(),
+                "date": today_iso,
                 "latitudeE7": 312_304_160,
                 "longitudeE7": 1_214_737_010,
                 "accuracyMeters": 32.5,
-                "capturedAt": now.isoformat().replace("+00:00", "Z"),
+                "capturedAt": now_utc.isoformat().replace("+00:00", "Z"),
             }
         ],
     }
@@ -250,6 +254,67 @@ class TelemetryServerTest(unittest.TestCase):
         self.assertEqual("203.0.113.*", masked_ip("203.0.113.89"))
         self.assertEqual("2001:db8:abcd::/48", masked_ip("2001:db8:abcd:12::5"))
         self.assertEqual("unknown", masked_ip("not-an-ip"))
+
+    def test_business_timezone_follows_os_or_override(self) -> None:
+        self.assertIsNotNone(resolve_business_timezone(""))
+        self.assertEqual(ZoneInfo("America/New_York"), resolve_business_timezone("America/New_York"))
+        self.assertEqual(ZoneInfo("Asia/Shanghai"), resolve_business_timezone("Asia/Shanghai"))
+        with self.assertRaisesRegex(ValueError, "TELEMETRY_TIMEZONE"):
+            resolve_business_timezone("Invalid/Timezone")
+
+        east_tz = ZoneInfo("Pacific/Kiritimati")  # UTC+14
+        west_tz = ZoneInfo("Pacific/Pago_Pago")   # UTC-11 (25 hours behind Kiritimati)
+        east_today = business_today(east_tz)
+        west_today = business_today(west_tz)
+        self.assertNotEqual(east_today, west_today)
+
+        with tempfile.TemporaryDirectory() as directory:
+            east_db = TelemetryDatabase(
+                Path(directory) / "east.sqlite3",
+                b"secret",
+                30,
+                encode_password("initial administrator password"),
+                business_timezone=east_tz,
+            )
+            west_db = TelemetryDatabase(
+                Path(directory) / "west.sqlite3",
+                b"secret",
+                30,
+                encode_password("initial administrator password"),
+                business_timezone=west_tz,
+            )
+            self.assertEqual(east_today.isoformat(), east_db.dashboard(7)["serverDate"])
+            self.assertEqual(west_today.isoformat(), west_db.dashboard(7)["serverDate"])
+
+            # Cross-timezone client (UTC+14) reporting into a UTC-11 server is accepted cleanly
+            now_utc = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+            cross_tz_payload = {
+                **payload(),
+                "date": east_today.isoformat(),
+                "timezone": "Pacific/Kiritimati",
+                "dailyMetrics": [
+                    {
+                        "date": east_today.isoformat(),
+                        "mode": "offline",
+                        "callCount": 2,
+                        "connectedCount": 1,
+                        "notConnectedCount": 1,
+                        "unknownCount": 0,
+                        "totalDurationSeconds": 30,
+                    }
+                ],
+                "locations": [
+                    {
+                        "date": east_today.isoformat(),
+                        "latitudeE7": 19_000_000,
+                        "longitudeE7": -1_574_000_000,
+                        "accuracyMeters": 20.0,
+                        "capturedAt": now_utc.isoformat().replace("+00:00", "Z"),
+                    }
+                ],
+            }
+            validated = validate_payload(cross_tz_payload, today=west_db.today())
+            self.assertEqual(east_today.isoformat(), validated["date"])
 
     def test_payload_accepts_legacy_release_and_rejects_invalid_fields(self) -> None:
         valid = payload()
@@ -356,7 +421,7 @@ class TelemetryServerTest(unittest.TestCase):
             self.assertNotIn(report["anonymousId"], str(dashboard))
 
             # Same device reporting on a previous day is deduplicated to 1 recent row with active_days=2
-            yesterday = (dt.datetime.now(dt.timezone.utc).date() - dt.timedelta(days=1)).isoformat()
+            yesterday = (business_today() - dt.timedelta(days=1)).isoformat()
             prev_report = payload()
             prev_report["date"] = yesterday
             prev_report["dailyMetrics"] = [{
@@ -375,6 +440,7 @@ class TelemetryServerTest(unittest.TestCase):
             self.assertEqual(2, dedup_dashboard["recent"][0]["active_days"])
             self.assertEqual(7, dedup_dashboard["recent"][0]["call_count"])
             self.assertEqual(3, dedup_dashboard["metrics"]["callsYesterday"])
+            self.assertEqual(1, dedup_dashboard["metrics"]["connectedYesterday"])
             self.assertEqual(1, dedup_dashboard["metrics"]["activeYesterday"])
             map_devices = database.map_data(30, 14, (120, 30, 123, 33))
             self.assertEqual("devices", map_devices["mode"])
@@ -406,7 +472,7 @@ class TelemetryServerTest(unittest.TestCase):
                 30,
                 encode_password("initial administrator password"),
             )
-            today = dt.datetime.now(dt.timezone.utc).date()
+            today = business_today()
             older_date = (today - dt.timedelta(days=10)).isoformat()
             recent_date = today.isoformat()
 
@@ -887,7 +953,7 @@ class TelemetryServerTest(unittest.TestCase):
                 ],
             )
 
-            yesterday = (dt.datetime.now(dt.timezone.utc).date() - dt.timedelta(days=1)).isoformat()
+            yesterday = (business_today() - dt.timedelta(days=1)).isoformat()
             with sqlite3.connect(db_path) as legacy:
                 legacy.executescript(
                     """
@@ -1112,7 +1178,7 @@ class TelemetryServerTest(unittest.TestCase):
                 database.ingest(validate_payload(p6), "240e:3a4:9911::6", "CN")
 
                 # 7) Recent GPS (within 7 days) when no same-day GPS and no subnet match
-                today = dt.datetime.now(dt.timezone.utc).date()
+                today = business_today()
                 yesterday_str = (today - dt.timedelta(days=1)).isoformat()
                 p7 = payload("77777777-7777-4777-8777-777777777777")
                 p7["date"] = yesterday_str
@@ -1195,7 +1261,7 @@ class TelemetryServerTest(unittest.TestCase):
             build_synthetic_xdb(v4_db, 4, [("203.0.113.0/24", "中国|江苏省|徐州市|电信|CN")])
             build_synthetic_xdb(v6_db, 6, [("240e:3a4::/24", "中国|北京市|北京市|电信|CN")])
 
-            today_str = dt.datetime.now(dt.timezone.utc).date().isoformat()
+            today_str = business_today().isoformat()
             with sqlite3.connect(db_path) as legacy:
                 legacy.executescript(
                     """

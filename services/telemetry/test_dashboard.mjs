@@ -749,4 +749,43 @@ assert.equal(document.querySelector('#recent-pagination').hidden, false);
 document.querySelector('#recent-next-page').click();
 assert.equal(document.querySelectorAll('#recent tr').length, 5);
 
+// Verify overview cards display yesterday figures alongside today figures
+dom.window.eval(`renderMetrics(${JSON.stringify({
+  rangeDays: 30,
+  retentionDays: 30,
+  metrics: {
+    activeToday: 16,
+    activeYesterday: 26,
+    activeRange: 40,
+    previousActiveRange: 5,
+    observedInstallations: 60,
+    locatedDevices: 35,
+    ipCount: 28,
+    callCount: 2000,
+    previousCallCount: 1500,
+    callsToday: 120,
+    connectedToday: 75,
+    callsYesterday: 768,
+    connectedYesterday: 514,
+    connectedCount: 1200,
+    notConnectedCount: 600,
+    unknownCount: 200,
+    connectionRate: 1200 / 1800,
+    previousConnectionRate: 0.6,
+    totalDurationSeconds: 7200,
+    averageDurationSeconds: 60,
+    latestVersion: '0.7.7',
+    latestVersionDevices: 32,
+    latestVersionRate: 0.8,
+  },
+})})`);
+const overviewCards = [...document.querySelectorAll('#metrics .metric-card')];
+assert.match(overviewCards[0].textContent, /今日活跃安装/);
+assert.match(overviewCards[0].textContent, /昨日 26 台/);
+assert.match(overviewCards[1].textContent, /今日外呼量/);
+assert.match(overviewCards[1].textContent, /昨日 768 通/);
+assert.match(overviewCards[1].textContent, /今日接通 75 通/);
+assert.equal(overviewCards[2].querySelector('.metric-delta'), null);
+assert.match(overviewCards[3].querySelector('.metric-delta').title, /前一个 30 天窗口/);
+
 console.log('Dashboard DOM rendering passed');

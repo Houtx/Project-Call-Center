@@ -26,6 +26,7 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from city_geo import CityGeoResolver
 from ip_geo import IpAddress, IpGeoResolver, _is_private_or_loopback
@@ -63,6 +64,27 @@ SUBNET_LEARN_MIN_RATIO_PERCENT = 80
 
 def utc_now() -> dt.datetime:
     return dt.datetime.now(dt.timezone.utc)
+
+
+def resolve_business_timezone(name: str | None = None) -> dt.tzinfo:
+    """Resolve the calendar-day timezone for daily rollups.
+
+    Uses TELEMETRY_TIMEZONE (an IANA timezone such as 'Asia/Shanghai' or
+    'America/New_York') when set; otherwise follows the server's local timezone.
+    """
+    raw = (name if name is not None else os.environ.get("TELEMETRY_TIMEZONE", "")).strip()
+    if not raw:
+        return dt.datetime.now().astimezone().tzinfo or dt.timezone.utc
+    try:
+        return ZoneInfo(raw)
+    except ZoneInfoNotFoundError as error:
+        raise ValueError(f"TELEMETRY_TIMEZONE is invalid: {raw}") from error
+
+
+def business_today(tz: dt.tzinfo | None = None) -> dt.date:
+    if tz is None:
+        return dt.datetime.now().astimezone().date()
+    return dt.datetime.now(tz).date()
 
 
 def iso_timestamp(value: dt.datetime | None = None) -> str:
@@ -186,7 +208,7 @@ def normalize_legacy_payload(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def validate_payload(payload: Any) -> dict[str, Any]:
+def validate_payload(payload: Any, today: dt.date | None = None) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise ValueError("request body must be an object")
     payload = normalize_legacy_payload(payload)
@@ -218,7 +240,7 @@ def validate_payload(payload: Any) -> dict[str, Any]:
     metrics = payload.get("dailyMetrics", [])
     if not isinstance(metrics, list) or len(metrics) > 31:
         raise ValueError("dailyMetrics is invalid")
-    today = utc_now().date()
+    today = today or business_today()
     active_date = parse_date(payload.get("date"), "date")
     if abs((dt.date.fromisoformat(active_date) - today).days) > 2:
         raise ValueError("date is outside the accepted clock-skew window")
@@ -245,7 +267,7 @@ def validate_payload(payload: Any) -> dict[str, Any]:
             raise ValueError("dailyMetrics result counts must equal callCount")
         metric_date = parse_date(item["date"], "dailyMetrics.date")
         metric_date_value = dt.date.fromisoformat(metric_date)
-        if metric_date_value < today - dt.timedelta(days=400) or metric_date_value > today + dt.timedelta(days=1):
+        if metric_date_value < today - dt.timedelta(days=400) or metric_date_value > today + dt.timedelta(days=2):
             raise ValueError("dailyMetrics.date is outside the retention window")
         normalized_metrics.append(
             {
@@ -275,11 +297,11 @@ def validate_payload(payload: Any) -> dict[str, Any]:
             raise ValueError("locations item is invalid")
         location_date = parse_date(item["date"], "locations.date")
         location_date_value = dt.date.fromisoformat(location_date)
-        if location_date_value < today - dt.timedelta(days=400) or location_date_value > today + dt.timedelta(days=1):
+        if location_date_value < today - dt.timedelta(days=400) or location_date_value > today + dt.timedelta(days=2):
             raise ValueError("locations.date is outside the retention window")
         captured_at = parse_timestamp(item["capturedAt"], "locations.capturedAt")
         captured_date = dt.datetime.fromisoformat(captured_at.replace("Z", "+00:00")).date()
-        if captured_date < today - dt.timedelta(days=401) or captured_date > today + dt.timedelta(days=1):
+        if captured_date < today - dt.timedelta(days=401) or captured_date > today + dt.timedelta(days=2):
             raise ValueError("locations.capturedAt is outside the retention window")
         if abs((captured_date - location_date_value).days) > 1:
             raise ValueError("locations date and capturedAt do not match")
@@ -515,6 +537,7 @@ class Config:
     ip2region_v4_path: Path | None = None
     ip2region_v6_path: Path | None = None
     china_cities_path: Path | None = None
+    business_timezone: dt.tzinfo | None = None
 
     @classmethod
     def from_environment(cls) -> "Config":
@@ -542,6 +565,7 @@ class Config:
             ip2region_v4_path=_resolve_geo_db_path("TELEMETRY_IP2REGION_V4_PATH", "ip2region_v4.xdb"),
             ip2region_v6_path=_resolve_geo_db_path("TELEMETRY_IP2REGION_V6_PATH", "ip2region_v6.xdb"),
             china_cities_path=_resolve_geo_db_path("TELEMETRY_CHINA_CITIES_PATH", "prefectures.json"),
+            business_timezone=resolve_business_timezone(),
         )
 
 
@@ -554,6 +578,7 @@ class TelemetryDatabase:
         admin_password_hash: str,
         ip_geo: IpGeoResolver | None = None,
         city_geo: CityGeoResolver | None = None,
+        business_timezone: dt.tzinfo | None = None,
     ) -> None:
         self.path = path
         self.identifier_secret = identifier_secret
@@ -561,8 +586,12 @@ class TelemetryDatabase:
         self.admin_password_hash = admin_password_hash
         self.ip_geo = ip_geo if ip_geo is not None else IpGeoResolver()
         self.city_geo = city_geo if city_geo is not None else CityGeoResolver()
+        self.business_timezone = business_timezone
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.initialize()
+
+    def today(self) -> dt.date:
+        return business_today(self.business_timezone)
 
     def connection(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self.path, timeout=5)
@@ -1303,7 +1332,7 @@ class TelemetryDatabase:
                         peer_updates,
                     )
 
-            cutoff = (utc_now().date() - dt.timedelta(days=self.retention_days)).isoformat()
+            cutoff = (self.today() - dt.timedelta(days=self.retention_days)).isoformat()
             cutoff_ts = f"{cutoff}T00:00:00Z"
             db.execute("DELETE FROM installation_days WHERE active_date < ?", (cutoff,))
             db.execute("DELETE FROM installation_locations WHERE location_date < ?", (cutoff,))
@@ -1346,7 +1375,7 @@ class TelemetryDatabase:
         bounds: tuple[float, float, float, float],
         end_date: str | None = None,
     ) -> dict[str, Any]:
-        today = utc_now().date()
+        today = self.today()
         if isinstance(days_or_start, int):
             days = days_or_start
             start = (today - dt.timedelta(days=days - 1)).isoformat()
@@ -1716,7 +1745,7 @@ class TelemetryDatabase:
         }
 
     def dashboard(self, days: int) -> dict[str, Any]:
-        today = utc_now().date()
+        today = self.today()
         start_date_obj = today - dt.timedelta(days=days - 1)
         start = start_date_obj.isoformat()
         today_text = today.isoformat()
@@ -1761,10 +1790,11 @@ class TelemetryDatabase:
                 SELECT
                   COALESCE(SUM(CASE WHEN metric_date = ? THEN call_count ELSE 0 END), 0) AS calls_today,
                   COALESCE(SUM(CASE WHEN metric_date = ? THEN connected_count ELSE 0 END), 0) AS connected_today,
-                  COALESCE(SUM(CASE WHEN metric_date = ? THEN call_count ELSE 0 END), 0) AS calls_yesterday
+                  COALESCE(SUM(CASE WHEN metric_date = ? THEN call_count ELSE 0 END), 0) AS calls_yesterday,
+                  COALESCE(SUM(CASE WHEN metric_date = ? THEN connected_count ELSE 0 END), 0) AS connected_yesterday
                 FROM daily_call_metrics WHERE metric_date IN (?, ?)
                 """,
-                (today_text, today_text, yesterday_text, today_text, yesterday_text),
+                (today_text, today_text, yesterday_text, yesterday_text, today_text, yesterday_text),
             ).fetchone()
             prev_calls = db.execute(
                 """
@@ -1930,6 +1960,7 @@ class TelemetryDatabase:
             "callsToday": int(day_calls["calls_today"] or 0),
             "connectedToday": int(day_calls["connected_today"] or 0),
             "callsYesterday": int(day_calls["calls_yesterday"] or 0),
+            "connectedYesterday": int(day_calls["connected_yesterday"] or 0),
             "previousCallCount": int(prev_calls["calls"] or 0),
             "connectedCount": int(calls["connected"] or 0),
             "notConnectedCount": int(calls["not_connected"] or 0),
@@ -2159,7 +2190,7 @@ class TelemetryHandler(BaseHTTPRequestHandler):
                 start_date = query.get("start_date", [None])[0]
                 end_date = query.get("end_date", [None])[0]
                 days_param = query.get("days", [None])[0]
-                today = utc_now().date()
+                today = self.app.database.today()
                 if start_date is not None or end_date is not None:
                     if not start_date or not end_date:
                         raise ValueError
@@ -2169,7 +2200,7 @@ class TelemetryHandler(BaseHTTPRequestHandler):
                         raise ValueError
                     if dt.date.fromisoformat(start_val) < today - dt.timedelta(days=400):
                         raise ValueError
-                    if dt.date.fromisoformat(end_val) > today + dt.timedelta(days=1):
+                    if dt.date.fromisoformat(end_val) > today + dt.timedelta(days=2):
                         raise ValueError
                     map_arg: int | str = start_val
                     map_end_arg: str | None = end_val
@@ -2235,7 +2266,7 @@ class TelemetryHandler(BaseHTTPRequestHandler):
                 start_date = query.get("start_date", [None])[0]
                 end_date = query.get("end_date", [None])[0]
                 days_param = query.get("days", [None])[0]
-                today = utc_now().date()
+                today = self.app.database.today()
                 if start_date is not None or end_date is not None:
                     if not start_date or not end_date:
                         raise ValueError
@@ -2245,7 +2276,7 @@ class TelemetryHandler(BaseHTTPRequestHandler):
                         raise ValueError
                     if dt.date.fromisoformat(start_val) < today - dt.timedelta(days=400):
                         raise ValueError
-                    if dt.date.fromisoformat(end_val) > today + dt.timedelta(days=1):
+                    if dt.date.fromisoformat(end_val) > today + dt.timedelta(days=2):
                         raise ValueError
                 elif days_param is not None:
                     days = int(days_param)
@@ -2356,7 +2387,7 @@ class TelemetryHandler(BaseHTTPRequestHandler):
             self.json_response(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"message": "Content-Type must be application/json"})
             return
         try:
-            payload = validate_payload(json.loads(self.read_body()))
+            payload = validate_payload(json.loads(self.read_body()), today=self.app.database.today())
             country = self.headers.get("X-Country-Code", "ZZ").upper().strip()
             self.app.database.ingest(payload, self.client_ip(), country)
         except (ValueError, json.JSONDecodeError) as error:
@@ -2505,6 +2536,7 @@ class TelemetryServer(ThreadingHTTPServer):
                 config.admin_password_hash,
                 ip_geo=self.ip_geo,
                 city_geo=self.city_geo,
+                business_timezone=config.business_timezone,
             )
             self.login_limiter = LoginLimiter()
             self._asset_versions = self._compute_asset_versions()

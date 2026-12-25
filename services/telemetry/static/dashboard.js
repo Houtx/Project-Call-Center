@@ -95,13 +95,14 @@ function metric(label, value, note, tone, options = {}) {
     const badge = document.createElement('span');
     badge.className = `metric-delta ${options.delta.tone}`;
     badge.textContent = options.delta.text;
+    if (options.deltaTitle) badge.title = options.deltaTitle;
     head.append(badge);
   }
   const strong = document.createElement('strong');
   strong.textContent = value;
   const small = document.createElement('small');
   small.textContent = note;
-  small.title = note;
+  small.title = options.noteTitle || note;
   node.append(head, strong);
   if (typeof options.progress === 'number' && Number.isFinite(options.progress)) {
     const track = document.createElement('div');
@@ -119,26 +120,47 @@ function metric(label, value, note, tone, options = {}) {
 
 function renderMetrics(data) {
   const m = data.metrics;
+  const activeYesterday = m.activeYesterday !== undefined ? numeric(m.activeYesterday) : null;
   const callsToday = m.callsToday !== undefined ? numeric(m.callsToday) : null;
   const connectedToday = m.connectedToday !== undefined ? numeric(m.connectedToday) : 0;
+  const callsYesterday = m.callsYesterday !== undefined ? numeric(m.callsYesterday) : null;
+  const connectedYesterday = m.connectedYesterday !== undefined ? numeric(m.connectedYesterday) : null;
   const locatedDevices = m.locatedDevices !== undefined ? numeric(m.locatedDevices) : null;
   const hasLatestVersion = Boolean(m.latestVersion);
   const latestVersionRate = numeric(m.latestVersionRate);
+  const previousWindowTitle = `对比前一个 ${data.rangeDays} 天窗口（第 ${data.rangeDays + 1}~${data.rangeDays * 2} 天前）`;
   const values = [
     [
       '今日活跃安装',
       number.format(m.activeToday),
-      '已启用匿名统计',
+      activeYesterday !== null
+        ? `昨日 ${number.format(activeYesterday)} 台 · 已启用匿名统计`
+        : '已启用匿名统计',
       'primary',
-      { delta: formatDelta(m.activeToday, m.activeYesterday, '较昨日') },
+      {
+        delta: formatDelta(m.activeToday, m.activeYesterday, '较昨日'),
+        deltaTitle: activeYesterday !== null
+          ? `今日 ${number.format(m.activeToday)} 台，昨日 ${number.format(activeYesterday)} 台`
+          : '',
+      },
     ],
     callsToday !== null
       ? [
         '今日外呼量',
         number.format(callsToday),
-        `今日接通 ${number.format(connectedToday)} 通`,
+        callsYesterday !== null
+          ? `昨日 ${number.format(callsYesterday)} 通 · 今日接通 ${number.format(connectedToday)} 通`
+          : `今日接通 ${number.format(connectedToday)} 通`,
         'teal',
-        { delta: formatDelta(callsToday, m.callsYesterday, '较昨日') },
+        {
+          delta: formatDelta(callsToday, m.callsYesterday, '较昨日'),
+          deltaTitle: callsYesterday !== null
+            ? `今日 ${number.format(callsToday)} 通，昨日 ${number.format(callsYesterday)} 通`
+            : '',
+          noteTitle: callsYesterday !== null && connectedYesterday !== null
+            ? `今日外呼 ${number.format(callsToday)} 通（接通 ${number.format(connectedToday)}）· 昨日外呼 ${number.format(callsYesterday)} 通（接通 ${number.format(connectedYesterday)}）`
+            : '',
+        },
       ]
       : [
         '来源 IP 数',
@@ -154,9 +176,10 @@ function renderMetrics(data) {
         : `观测安装 ${number.format(m.observedInstallations)}`,
       'teal',
       {
-        delta: data.rangeDays <= (data.retentionDays || 30)
+        delta: data.rangeDays * 2 <= (data.retentionDays || 30)
           ? formatDelta(m.activeRange, m.previousActiveRange, '较上期')
           : null,
+        deltaTitle: previousWindowTitle,
       },
     ],
     [
@@ -164,7 +187,10 @@ function renderMetrics(data) {
       number.format(m.callCount),
       `接通 ${number.format(m.connectedCount)} · 未接 ${number.format(m.notConnectedCount)}`,
       'teal',
-      { delta: formatDelta(m.callCount, m.previousCallCount, '较上期') },
+      {
+        delta: formatDelta(m.callCount, m.previousCallCount, '较上期'),
+        deltaTitle: previousWindowTitle,
+      },
     ],
     [
       '有效接通率',
@@ -173,6 +199,7 @@ function renderMetrics(data) {
       'primary',
       {
         delta: formatDelta(m.connectionRate, m.previousConnectionRate, '较上期', true),
+        deltaTitle: previousWindowTitle,
         progress: numeric(m.connectionRate),
       },
     ],
