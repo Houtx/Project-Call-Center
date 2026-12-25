@@ -1192,7 +1192,7 @@ class TelemetryServerTest(unittest.TestCase):
                 p7_today["locations"] = []
                 database.ingest(validate_payload(p7_today), "2409:8925:8822::7", "CN")
 
-                # 8) IPv4 same-city GPS -> no mismatch; IPv4 different-city GPS -> location_mismatch=True; province-level IPv4 -> no mismatch
+                # 8) Location enabled always prefers GPS (both IPv4 and IPv6); IPv4 different-city GPS flags proxy (location_mismatch=True)
                 p8 = payload("88888888-8888-4888-8888-888888888888")
                 p8["locations"][0]["latitudeE7"] = 346_800_000
                 p8["locations"][0]["longitudeE7"] = 1_166_200_000
@@ -1208,6 +1208,24 @@ class TelemetryServerTest(unittest.TestCase):
                 p10["locations"][0]["longitudeE7"] = 1_166_200_000
                 database.ingest(validate_payload(p10), "192.0.2.70", "CN")
 
+                # 8b) IPv4 WITHOUT location falls back to IP region with no proxy warning
+                p11 = payload("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")
+                p11["locations"] = []
+                database.ingest(validate_payload(p11), "198.51.100.80", "CN")
+
+                # 8c) IPv4 with recent 7-day GPS (no same-day GPS) + different-city IPv4 -> prefers gps_recent and flags proxy
+                p12_yest = payload("cccccccc-cccc-4ccc-8ccc-cccccccccccc")
+                p12_yest["date"] = yesterday_str
+                p12_yest["locations"][0]["date"] = yesterday_str
+                p12_yest["locations"][0]["capturedAt"] = f"{yesterday_str}T08:00:00Z"
+                p12_yest["locations"][0]["latitudeE7"] = 346_800_000
+                p12_yest["locations"][0]["longitudeE7"] = 1_166_200_000
+                database.ingest(validate_payload(p12_yest), "203.0.113.90", "CN")
+
+                p12_today = payload("cccccccc-cccc-4ccc-8ccc-cccccccccccc")
+                p12_today["locations"] = []
+                database.ingest(validate_payload(p12_today), "198.51.100.90", "CN")
+
                 dash = database.dashboard(30)
                 by_ip = {row["ip_address"]: row for row in dash["recent"]}
 
@@ -1219,21 +1237,32 @@ class TelemetryServerTest(unittest.TestCase):
 
                 self.assertEqual("江苏省 南京市", by_ip["2409:8925:8822::7"]["resolved_region"])
                 self.assertEqual("gps_recent", by_ip["2409:8925:8822::7"]["region_source"])
+                self.assertFalse(by_ip["2409:8925:8822::7"]["location_mismatch"])
 
                 self.assertEqual("江苏省 徐州市", by_ip["203.0.113.50"]["resolved_region"])
-                self.assertEqual("ip", by_ip["203.0.113.50"]["region_source"])
+                self.assertEqual("gps", by_ip["203.0.113.50"]["region_source"])
                 self.assertFalse(by_ip["203.0.113.50"]["location_mismatch"])
 
-                self.assertEqual("江苏省 南京市", by_ip["198.51.100.60"]["resolved_region"])
-                self.assertEqual("ip", by_ip["198.51.100.60"]["region_source"])
+                self.assertEqual("上海市", by_ip["198.51.100.60"]["resolved_region"])
+                self.assertEqual("gps", by_ip["198.51.100.60"]["region_source"])
+                self.assertEqual("江苏省 南京市", by_ip["198.51.100.60"]["ip_region"])
                 self.assertEqual("上海市", by_ip["198.51.100.60"]["location_region"])
                 self.assertTrue(by_ip["198.51.100.60"]["location_mismatch"])
 
-                self.assertEqual("江苏省", by_ip["192.0.2.70"]["resolved_region"])
+                self.assertEqual("江苏省 徐州市", by_ip["192.0.2.70"]["resolved_region"])
+                self.assertEqual("gps", by_ip["192.0.2.70"]["region_source"])
                 self.assertFalse(by_ip["192.0.2.70"]["location_mismatch"])
 
+                self.assertEqual("江苏省 南京市", by_ip["198.51.100.80"]["resolved_region"])
+                self.assertEqual("ip", by_ip["198.51.100.80"]["region_source"])
+                self.assertFalse(by_ip["198.51.100.80"]["location_mismatch"])
+
+                self.assertEqual("江苏省 徐州市", by_ip["198.51.100.90"]["resolved_region"])
+                self.assertEqual("gps_recent", by_ip["198.51.100.90"]["region_source"])
+                self.assertTrue(by_ip["198.51.100.90"]["location_mismatch"])
+
                 ip_regions = {item["label"]: item["value"] for item in dash["dimensions"]["ipRegions"]}
-                self.assertEqual(5, ip_regions["江苏省 徐州市"])
+                self.assertEqual(7, ip_regions["江苏省 徐州市"])
 
                 # 9) Reopen existing database without migration columns dropped -> verifies startup backfill preserves consistency
                 reopened = TelemetryDatabase(

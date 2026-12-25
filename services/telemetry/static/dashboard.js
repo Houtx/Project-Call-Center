@@ -642,6 +642,23 @@ function renderFilteredRecent() {
           td.title = '所选时段无外呼记录';
         }
         td.append(wrap);
+      } else if (index === 7) {
+        const cell = document.createElement('span');
+        cell.className = 'ip-cell';
+        const ipText = document.createElement('span');
+        ipText.className = 'ip-text';
+        ipText.textContent = value;
+        cell.append(ipText);
+        if (row.location_mismatch) {
+          const badge = document.createElement('span');
+          badge.className = 'region-badge proxy';
+          badge.textContent = '疑似代理IP';
+          cell.append(badge);
+          const rawIpRegion = row.ip_region || '未知';
+          const locRegion = row.location_region || (sourceKey === 'gps_recent' ? displayRegion : '无');
+          td.title = `IP：${value}｜IP 库归属地：${rawIpRegion}｜设备定位：${locRegion}｜与定位归属地冲突，疑似使用代理 IP`;
+        }
+        td.append(cell);
       } else if (index === 8) {
         const cell = document.createElement('span');
         cell.className = 'region-cell';
@@ -660,23 +677,17 @@ function renderFilteredRecent() {
           badge.textContent = '网段学习';
           cell.append(badge);
         }
-        if (row.location_mismatch) {
-          const badge = document.createElement('span');
-          badge.className = 'region-badge mismatch';
-          badge.textContent = '定位不符';
-          cell.append(badge);
-        }
         td.append(cell);
         const sourceLabel = regionSourceLabels[sourceKey] || 'IP 库';
         const rawIpRegion = row.ip_region || '未知';
-        const locRegion = row.location_region || '无';
+        const locRegion = row.location_region || (sourceKey === 'gps_recent' ? displayRegion : '无');
         const tooltipParts = [
           `最终：${displayRegion}（来源：${sourceLabel}）`,
-          `原始 IP 库：${rawIpRegion}`,
           `设备定位：${locRegion}`,
+          `原始 IP 库：${rawIpRegion}`,
         ];
         if (row.location_mismatch) {
-          tooltipParts.push('提醒：IP 归属地与设备定位城市不一致');
+          tooltipParts.push('提醒：IP 归属地与设备定位冲突（疑似代理IP）');
         }
         td.title = tooltipParts.join('｜');
       } else {
@@ -734,7 +745,7 @@ function csvEscape(value) {
 
 function exportRecentCsv() {
   const rows = getFilteredRecentRows();
-  const headers = ['最后活跃', '安装标识', '模式', '时段外呼', '接通率', 'APP版本', 'Android API', '国家', '时区', 'IP地址', '归属地', '运营商', '最近定位日期', '定位不符'];
+  const headers = ['最后活跃', '安装标识', '模式', '时段外呼', '接通率', 'APP版本', 'Android API', '国家', '时区', 'IP地址', '归属地', '运营商', '最近定位日期', '疑似代理IP'];
   const lines = [headers.map(csvEscape).join(',')];
   rows.forEach((row) => {
     const calls = numeric(row.call_count);

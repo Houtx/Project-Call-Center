@@ -676,8 +676,8 @@ const badgeRows = [
     ip_address: '203.0.113.89',
     ip_region: '江苏省 南京市',
     location_region: '上海市',
-    resolved_region: '江苏省 南京市',
-    region_source: 'ip',
+    resolved_region: '上海市',
+    region_source: 'gps',
     location_mismatch: true,
     ip_isp: '中国电信',
     call_count: 100,
@@ -694,7 +694,10 @@ assert.equal(renderedRows[0].querySelector('.region-badge.gps').textContent, '�
 assert.match(renderedRows[0].children[8].title, /来源：当日定位/);
 assert.equal(renderedRows[1].querySelector('.region-badge.subnet').textContent, '网段学习');
 assert.match(renderedRows[1].children[8].title, /网段学习 \/40/);
-assert.equal(renderedRows[2].querySelector('.region-badge.mismatch').textContent, '定位不符');
+assert.equal(renderedRows[2].children[7].querySelector('.region-badge.proxy').textContent, '疑似代理IP');
+assert.match(renderedRows[2].children[7].title, /疑似使用代理 IP/);
+assert.equal(renderedRows[2].children[8].querySelector('.region-badge.gps').textContent, '定位');
+assert.equal(renderedRows[2].children[8].querySelector('.region-badge.proxy'), null);
 assert.match(renderedRows[2].children[8].title, /设备定位：上海市/);
 
 // Filter by mismatch status and sort by calls

@@ -961,20 +961,15 @@ class TelemetryDatabase:
         consensus_48: str,
         consensus_40: str,
     ) -> tuple[str, str]:
-        if not is_ipv6_text(ip_text):
-            if ip_region and ip_region != "未知":
-                return (ip_region, "ip")
-            if same_day_loc:
-                return (same_day_loc, "gps")
-            return (ip_region or "未知", "ip")
         if same_day_loc:
             return (same_day_loc, "gps")
-        if consensus_48:
-            return (consensus_48, "subnet_48")
-        if consensus_40:
-            return (consensus_40, "subnet_40")
         if recent_loc:
             return (recent_loc, "gps_recent")
+        if is_ipv6_text(ip_text):
+            if consensus_48:
+                return (consensus_48, "subnet_48")
+            if consensus_40:
+                return (consensus_40, "subnet_40")
         return (ip_region or "未知", "ip")
 
     def _lookup_recent_location_region(
@@ -1038,24 +1033,24 @@ class TelemetryDatabase:
             c48 = ""
             c40 = ""
             recent_loc = ""
-            if is_ipv6_text(ip_val) and not same_day_loc:
+            if not same_day_loc and self.city_geo.available:
+                candidates = locations_by_install.get(row["install_hash"], ())
+                if candidates:
+                    try:
+                        ref_date = dt.date.fromisoformat(row["active_date"])
+                        min_date = (ref_date - dt.timedelta(days=RECENT_LOCATION_WINDOW_DAYS)).isoformat()
+                        for loc_date, lat_e7, lon_e7 in candidates:
+                            if min_date <= loc_date <= row["active_date"]:
+                                recent_loc = self.city_geo.lookup(lat_e7 / 10_000_000, lon_e7 / 10_000_000)
+                                if recent_loc:
+                                    break
+                    except ValueError:
+                        pass
+            if is_ipv6_text(ip_val) and not same_day_loc and not recent_loc:
                 p48 = ipv6_prefix(ip_val, 48)
                 p40 = ipv6_prefix(ip_val, 40)
                 c48 = consensus.get((48, p48), "") if p48 else ""
                 c40 = consensus.get((40, p40), "") if p40 else ""
-                if not c48 and not c40 and self.city_geo.available:
-                    candidates = locations_by_install.get(row["install_hash"], ())
-                    if candidates:
-                        try:
-                            ref_date = dt.date.fromisoformat(row["active_date"])
-                            min_date = (ref_date - dt.timedelta(days=RECENT_LOCATION_WINDOW_DAYS)).isoformat()
-                            for loc_date, lat_e7, lon_e7 in candidates:
-                                if min_date <= loc_date <= row["active_date"]:
-                                    recent_loc = self.city_geo.lookup(lat_e7 / 10_000_000, lon_e7 / 10_000_000)
-                                    if recent_loc:
-                                        break
-                        except ValueError:
-                            pass
             new_resolved, new_source = self._compute_resolved_region(
                 ip_val,
                 row["ip_region"],
@@ -1221,7 +1216,7 @@ class TelemetryDatabase:
             for target_date in sorted(affected_dates):
                 day_row = db.execute(
                     """
-                    SELECT ip_address, ip_masked, ip_region, location_region, last_seen_at
+                    SELECT ip_address, ip_masked, ip_region, location_region, last_seen_at, country_code
                     FROM installation_days
                     WHERE install_hash = ? AND active_date = ?
                     """,
@@ -1231,7 +1226,7 @@ class TelemetryDatabase:
                     continue
                 ip_val = day_row["ip_address"] or day_row["ip_masked"]
                 same_day_loc = day_row["location_region"]
-                if is_ipv6_text(ip_val) and same_day_loc:
+                if is_ipv6_text(ip_val) and same_day_loc and day_row["country_code"] in {"CN", "ZZ"}:
                     for plen in (48, 40):
                         pref = ipv6_prefix(ip_val, plen)
                         if pref:
@@ -1248,19 +1243,22 @@ class TelemetryDatabase:
                                 (pref, plen, install_hash, same_day_loc, day_row["last_seen_at"]),
                             )
                             touched_prefixes.add((plen, pref))
-                p48 = ipv6_prefix(ip_val, 48) if is_ipv6_text(ip_val) else None
-                p40 = ipv6_prefix(ip_val, 40) if is_ipv6_text(ip_val) else None
-                needed = set()
-                if p48:
-                    needed.add((48, p48))
-                if p40:
-                    needed.add((40, p40))
-                consensus = self._prefix_consensus_map(db, needed)
-                c48 = consensus.get((48, p48), "") if p48 else ""
-                c40 = consensus.get((40, p40), "") if p40 else ""
                 recent_loc = ""
-                if is_ipv6_text(ip_val) and not same_day_loc and not c48 and not c40:
+                if not same_day_loc:
                     recent_loc = self._lookup_recent_location_region(db, install_hash, target_date)
+                c48 = ""
+                c40 = ""
+                if is_ipv6_text(ip_val) and not same_day_loc and not recent_loc:
+                    p48 = ipv6_prefix(ip_val, 48)
+                    p40 = ipv6_prefix(ip_val, 40)
+                    needed = set()
+                    if p48:
+                        needed.add((48, p48))
+                    if p40:
+                        needed.add((40, p40))
+                    consensus = self._prefix_consensus_map(db, needed)
+                    c48 = consensus.get((48, p48), "") if p48 else ""
+                    c40 = consensus.get((40, p40), "") if p40 else ""
                 new_resolved, new_source = self._compute_resolved_region(
                     ip_val,
                     day_row["ip_region"],
@@ -1296,20 +1294,21 @@ class TelemetryDatabase:
                     p40 = ipv6_prefix(peer_ip, 40)
                     if (48, p48) not in touched_prefixes and (40, p40) not in touched_prefixes:
                         continue
-                    c48 = refreshed_consensus.get((48, p48), "") if p48 else ""
-                    c40 = refreshed_consensus.get((40, p40), "") if p40 else ""
-                    if not c48 and not c40:
-                        peer_consensus = self._prefix_consensus_map(
-                            db,
-                            {k for k in ((48, p48), (40, p40)) if k[1]},
-                        )
-                        c48 = peer_consensus.get((48, p48), "") if p48 else ""
-                        c40 = peer_consensus.get((40, p40), "") if p40 else ""
-                    recent_loc = ""
-                    if not c48 and not c40:
-                        recent_loc = self._lookup_recent_location_region(
-                            db, peer["install_hash"], peer["active_date"]
-                        )
+                    recent_loc = self._lookup_recent_location_region(
+                        db, peer["install_hash"], peer["active_date"]
+                    )
+                    c48 = ""
+                    c40 = ""
+                    if not recent_loc:
+                        c48 = refreshed_consensus.get((48, p48), "") if p48 else ""
+                        c40 = refreshed_consensus.get((40, p40), "") if p40 else ""
+                        if not c48 and not c40:
+                            peer_consensus = self._prefix_consensus_map(
+                                db,
+                                {k for k in ((48, p48), (40, p40)) if k[1]},
+                            )
+                            c48 = peer_consensus.get((48, p48), "") if p48 else ""
+                            c40 = peer_consensus.get((40, p40), "") if p40 else ""
                     new_resolved, new_source = self._compute_resolved_region(
                         peer_ip,
                         peer["ip_region"],
@@ -1922,11 +1921,20 @@ class TelemetryDatabase:
         mismatch_count = 0
         for row in recent_rows:
             item = dict(row)
-            mismatch = (
-                not is_ipv6_text(item["ip_address"])
-                and bool(item["location_region"])
-                and not regions_match(item["ip_region"], item["location_region"])
+            effective_loc = (
+                item["location_region"]
+                or (item["resolved_region"] if item["region_source"] == "gps_recent" else "")
             )
+            if effective_loc:
+                if is_ipv6_text(item["ip_address"]):
+                    mismatch = (
+                        item["country_code"] not in {"CN", "ZZ"}
+                        and not regions_match(item["ip_region"], effective_loc)
+                    )
+                else:
+                    mismatch = not regions_match(item["ip_region"], effective_loc)
+            else:
+                mismatch = False
             item["location_mismatch"] = mismatch
             if mismatch:
                 mismatch_count += 1
