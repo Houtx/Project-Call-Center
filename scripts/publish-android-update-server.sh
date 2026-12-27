@@ -4,7 +4,7 @@ set -euo pipefail
 UPDATE_SERVER_SSH="${UPDATE_SERVER_SSH:?set UPDATE_SERVER_SSH, for example deploy-user@update.example.com}"
 UPDATE_SERVER_IDENTITY_FILE="${UPDATE_SERVER_IDENTITY_FILE:-}"
 UPDATE_SERVER_ROOT="${UPDATE_SERVER_ROOT:-/opt/project-call-center-update/public}"
-UPDATE_SERVER_BASE_URL="${UPDATE_SERVER_BASE_URL:-https://call.haoyunqiankun.com}"
+UPDATE_SERVER_BASE_URL="${UPDATE_SERVER_BASE_URL:-https://call.xztianzhixin.com}"
 UPDATE_GITHUB_REPOSITORY="${UPDATE_GITHUB_REPOSITORY:-Houtx/Project-Call-Center}"
 MANIFEST_PATH="${1:-release-assets/release.json}"
 

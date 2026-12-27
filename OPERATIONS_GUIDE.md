@@ -196,7 +196,7 @@ docker compose --env-file deploy/.env.production -f deploy/compose.production.ya
 
 ### 发布资产
 
-APK 自动更新以 `https://call.haoyunqiankun.com` 为主，GitHub Release 作为公开下载和备用分发入口。APK 只作为发布资产，不提交进 Git 历史；发布内容不得包含生产配置、客户数据或签名证书。两个发布位置每个版本都至少包含：
+APK 自动更新以 `https://call.xztianzhixin.com` 为主（6 个月过渡期内与旧域名 `https://call.haoyunqiankun.com` 双域名并行，确保已安装的 `<= v0.7.8` 客户端平滑升级），GitHub Release 作为公开下载和备用分发入口。APK 只作为发布资产，不提交进 Git 历史；发布内容不得包含生产配置、客户数据或签名证书。两个发布位置每个版本都至少包含：
 
 - 正式签名 APK
 - `release.json`

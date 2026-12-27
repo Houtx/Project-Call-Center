@@ -2,9 +2,10 @@
 
 ## 生产地址与用途
 
-- 更新清单：`https://call.haoyunqiankun.com/release.json`
-- APK 基地址：`https://call.haoyunqiankun.com/releases/`
-- 健康检查：`https://call.haoyunqiankun.com/healthz`
+- 更新清单：`https://call.xztianzhixin.com/release.json`
+- APK 基地址：`https://call.xztianzhixin.com/releases/`
+- 健康检查：`https://call.xztianzhixin.com/healthz`
+- 过渡期兼容域名：`https://call.haoyunqiankun.com`（与 `call.xztianzhixin.com` 在 6 个月双域名过渡期内共用同一静态目录与统计后端，保障已安装的 `<= v0.7.8` APK 平滑升级）
 - 服务器静态目录：`/opt/project-call-center-update/public`
 - Nginx 配置模板：[deploy/nginx-android-update.conf](deploy/nginx-android-update.conf)
 
@@ -34,7 +35,7 @@
 1. 确认域名已经解析到目标服务器，并记录所有现有站点的公网和源站状态。
 2. 只读检查 `free -h`、`df -h`、`ss -lntup`、现有 Nginx vhost 和证书。
 3. 创建独立静态目录，不复用其他项目目录。
-4. 使用 Certbot 为 `call.haoyunqiankun.com` 签发证书，ACME webroot 固定为 `/var/www/certbot`。
+4. 使用 Certbot 为 `call.xztianzhixin.com` 签发证书，ACME webroot 固定为 `/var/www/certbot`（6 个月双域名过渡期内可同时签发含 `call.haoyunqiankun.com` 的 SAN 证书，或保留独立旧域名 vhost 与证书并行）。
 5. 安装 `deploy/nginx-android-update.conf` 为独立 vhost。
 6. 必须先执行 `sudo nginx -t`；通过后只执行 `sudo systemctl reload nginx`，禁止重启整台服务器或其他项目。
 7. 检查 `/healthz`、清单、APK、TLS 证书，并重复验证所有既有站点。
@@ -58,9 +59,9 @@
 2. 构建时固定更新地址：
 
 ```bash
-CALL_CENTER_UPDATE_MANIFEST_URL=https://call.haoyunqiankun.com/release.json
-CALL_CENTER_UPDATE_RELEASES_BASE_URL=https://call.haoyunqiankun.com/releases/
-CALL_CENTER_TELEMETRY_URL=https://call.haoyunqiankun.com/api/telemetry/v1/daily
+CALL_CENTER_UPDATE_MANIFEST_URL=https://call.xztianzhixin.com/release.json
+CALL_CENTER_UPDATE_RELEASES_BASE_URL=https://call.xztianzhixin.com/releases/
+CALL_CENTER_TELEMETRY_URL=https://call.xztianzhixin.com/api/telemetry/v1/daily
 ```
 
 3. 生成 `release-assets/release.json`，核对版本、包名、文件名、大小和 SHA-256。
@@ -100,7 +101,7 @@ GitHub 仓库默认为 `Houtx/Project-Call-Center`；在 fork 或其他公开仓
 
 - 目标主机为共享低配服务器：2 vCPU、约 1.9 GiB 内存，部署时约 1.3 GiB `MemAvailable`，根盘约 36 GiB 可用。
 - 因完整 CRM 常驻资源门槛不满足，本次只部署无常驻进程的 Nginx 静态更新服务。
-- `call.haoyunqiankun.com` 已启用独立 Nginx vhost 和 Let's Encrypt 证书，证书由 Certbot 定时任务自动续期；首次部署已完成 `certbot renew --dry-run` 演练。
+- 首次部署时 `call.haoyunqiankun.com` 启用独立 Nginx vhost 和 Let's Encrypt 证书，证书由 Certbot 定时任务自动续期；首次部署已完成 `certbot renew --dry-run` 演练。后续主域名迁移至 `call.xztianzhixin.com`，并在 6 个月过渡期内与 `call.haoyunqiankun.com` 双域名并行。
 - 首次上线已同步 `v0.6.3`，公网清单与 APK 的大小、SHA-256 校验一致。
 - 上线前后既有站点的公网和源站 HTTP 状态保持一致；部署过程只执行 Nginx 配置检查和 reload，没有重启其他服务。
 - 统计管理端已部署为独立 systemd 服务，只监听 `127.0.0.1:18820`，实测常驻内存约 14 MiB，内存硬上限 96 MiB。

@@ -130,9 +130,9 @@ npm run dev:web
 | 参数 | 用途 |
 | --- | --- |
 | `CALL_CENTER_API_URL` | 可选的默认服务器建议值，Release 只允许 HTTPS |
-| `CALL_CENTER_UPDATE_MANIFEST_URL` | 更新清单 URL；Release 构建必填，必须 HTTPS |
-| `CALL_CENTER_UPDATE_RELEASES_BASE_URL` | APK 资产下载基地址；Release 构建必填，必须 HTTPS 且以 `/` 结尾 |
-| `CALL_CENTER_TELEMETRY_URL` | 可选匿名日活与外呼汇总接收地址；必须 HTTPS；官方构建使用 `https://call.haoyunqiankun.com/api/telemetry/v1/daily`；APP 同时从该地址的同源域名读取最新公告 |
+| `CALL_CENTER_UPDATE_MANIFEST_URL` | 更新清单 URL；Release 构建必填，必须 HTTPS；官方构建使用 `https://call.xztianzhixin.com/release.json` |
+| `CALL_CENTER_UPDATE_RELEASES_BASE_URL` | APK 资产下载基地址；Release 构建必填，必须 HTTPS 且以 `/` 结尾；官方构建使用 `https://call.xztianzhixin.com/releases/` |
+| `CALL_CENTER_TELEMETRY_URL` | 可选匿名日活与外呼汇总接收地址；必须 HTTPS；官方构建使用 `https://call.xztianzhixin.com/api/telemetry/v1/daily`（6 个月过渡期内服务端同步兼容旧域名 `call.haoyunqiankun.com`）；APP 同时从该地址的同源域名读取最新公告 |
 | `CALL_CENTER_DEBUG_AGENT_USERNAME` / `CALL_CENTER_DEBUG_AGENT_PASSWORD` | 可选 Debug 登录预填值，只能在本机环境或 CI 注入 |
 | `CALL_CENTER_KEYSTORE_FILE` | Release 签名 keystore 路径 |
 | `CALL_CENTER_KEYSTORE_PASSWORD` | keystore 密码，只从密码管理器或 CI 注入 |

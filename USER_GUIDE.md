@@ -144,7 +144,7 @@ CSV 可以从 [examples/customers-template.csv](examples/customers-template.csv)
 ### 1. 首次安装与更新门禁
 
 1. 从本源码仓库的 GitHub Release 页或公司指定下载地址安装已签名 APK。APK 是 Release 资产，不提交进 Git 历史；Release 中不得包含客户数据或生产配置。
-2. APP 每次进程冷启动都先请求 `https://call.haoyunqiankun.com/release.json`；普通后台恢复或从系统拨号器返回不会重复检查。
+2. APP 每次进程冷启动都先请求 `https://call.xztianzhixin.com/release.json`（`<= v0.7.8` 旧版在 6 个月过渡期内继续兼容请求 `https://call.haoyunqiankun.com/release.json`）；普通后台恢复或从系统拨号器返回不会重复检查。
 3. 新版本存在时，APP 下载 APK，校验大小、SHA-256、包名、版本号和签名，然后打开系统安装器。
 4. 如系统要求“允许此来源安装应用”，授权后回到 APP 继续安装。
 5. 更新检查失败、下载失败或取消安装时，APP 保持锁定；恢复网络或完成安装后才能继续使用。
@@ -247,7 +247,7 @@ APP 需要：
 
 | 现象 | 首先检查 | 处理 |
 | --- | --- | --- |
-| APP 一直停在“正在检查更新” | 手机是否可访问 `https://call.haoyunqiankun.com/release.json` | 恢复网络后点击重试；生产更新源不可达时 APP 不会绕过检查进入业务，可由管理员从 GitHub Release 人工分发同版 APK |
+| APP 一直停在“正在检查更新” | 手机是否可访问 `https://call.xztianzhixin.com/release.json`（旧版 `<= v0.7.8` 为 `https://call.haoyunqiankun.com/release.json`） | 恢复网络后点击重试；生产更新源不可达时 APP 不会绕过检查进入业务，可由管理员从 GitHub Release 人工分发同版 APK |
 | 独立模式忘记密码 | 是否仍记得正确密码 | 密码无法找回；只能清除 APP 数据并重新导入，原本机记录会丢失 |
 | 无法安装更新 | “允许此来源安装”权限、存储空间 | 授权后返回 APP，重新打开系统安装器 |
 | 服务器地址无法验证 | HTTPS、域名、证书、`/api/v1/health` | 使用域名或完整 HTTPS 地址，不要携带查询参数 |
