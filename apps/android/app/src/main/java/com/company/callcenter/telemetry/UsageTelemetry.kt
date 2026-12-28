@@ -112,7 +112,7 @@ internal object UsageTelemetryPolicy {
                 storedEnabled && endpointMatches
         )
 
-    const val CURRENT_POLICY_VERSION = 1
+    const val CURRENT_POLICY_VERSION = 2
 }
 
 internal object UsageTelemetryDisablePolicy {

@@ -68,14 +68,24 @@ class UsageTelemetryPolicyTest {
                 currentPolicyVersion = 1,
             ),
         )
+        assertTrue(
+            UsageTelemetryPolicy.initialEnabled(
+                endpointAvailable = true,
+                hasStoredPreference = true,
+                storedEnabled = true,
+                endpointMatches = false,
+                storedPolicyVersion = 1,
+                currentPolicyVersion = UsageTelemetryPolicy.CURRENT_POLICY_VERSION,
+            ),
+        )
         assertFalse(
             UsageTelemetryPolicy.initialEnabled(
                 endpointAvailable = true,
                 hasStoredPreference = true,
                 storedEnabled = false,
                 endpointMatches = false,
-                storedPolicyVersion = 1,
-                currentPolicyVersion = 1,
+                storedPolicyVersion = UsageTelemetryPolicy.CURRENT_POLICY_VERSION,
+                currentPolicyVersion = UsageTelemetryPolicy.CURRENT_POLICY_VERSION,
             ),
         )
         assertFalse(
@@ -85,7 +95,7 @@ class UsageTelemetryPolicyTest {
                 storedEnabled = false,
                 endpointMatches = false,
                 storedPolicyVersion = 0,
-                currentPolicyVersion = 1,
+                currentPolicyVersion = UsageTelemetryPolicy.CURRENT_POLICY_VERSION,
             ),
         )
     }
