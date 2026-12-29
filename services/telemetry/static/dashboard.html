@@ -45,6 +45,7 @@
     <div class="subnav-inner">
       <nav class="section-nav" aria-label="页面导航">
         <a href="#overview" class="is-active" data-section="overview">运营概览</a>
+        <a href="#insights-section" data-section="insights-section">深度分析</a>
         <a href="#map-section" data-section="map-section">地理分布</a>
         <a href="#announcements-section" data-section="announcements-section">终端公告</a>
         <a href="#distribution" data-section="distribution">终端分布</a>
@@ -93,6 +94,104 @@
           </div>
         </div>
         <div id="trend" class="trend-chart" role="group" aria-label="每日外呼趋势"></div>
+      </article>
+    </section>
+
+    <section id="insights-section" class="workspace-section" aria-labelledby="insights-title">
+      <div class="workspace-heading">
+        <div>
+          <p class="section-kicker">Operational Intelligence</p>
+          <h2 id="insights-title">运营深度分析</h2>
+          <p>技术质量与风控异常诊断、坐席开工节奏与星期规律、新增留存与沉默流失预警</p>
+        </div>
+        <span id="insights-summary" class="section-summary">正在汇总分析</span>
+      </div>
+
+      <div class="insights-two-col">
+        <article class="dashboard-panel insight-panel">
+          <div class="panel-heading">
+            <div>
+              <h3>技术质量与风控异常</h3>
+              <p>未知结果率排查、疑似代理 IP、跨城异动与旧版本滞后监控</p>
+            </div>
+            <div id="quality-dim-tabs" class="segmented-tabs" role="tablist" aria-label="未知率排查维度">
+              <button type="button" class="segmented-tab active" role="tab" aria-selected="true" data-dim="api">按系统</button>
+              <button type="button" class="segmented-tab" role="tab" aria-selected="false" data-dim="version">按版本</button>
+            </div>
+          </div>
+          <div id="quality-kpis" class="mini-kpi-grid"></div>
+          <div class="insight-subblock">
+            <div class="subblock-head">
+              <span class="dimension-label">未知结果率排查（Top 6）</span>
+              <span id="quality-outdated-note" class="muted"></span>
+            </div>
+            <div id="quality-unknown-bars" class="bar-list"></div>
+          </div>
+          <div class="insight-subblock">
+            <div class="subblock-head">
+              <span class="dimension-label">重点异常设备</span>
+              <span id="quality-anomaly-count" class="muted"></span>
+            </div>
+            <div id="quality-anomalies" class="insight-list"></div>
+          </div>
+        </article>
+
+        <article class="dashboard-panel insight-panel">
+          <div class="panel-heading">
+            <div>
+              <h3>坐席开工节奏与星期规律</h3>
+              <p>基于每日首呼时间与星期维度对比外呼活跃度及有效接通率</p>
+            </div>
+            <span id="rhythm-highlight" class="meta-pill" hidden></span>
+          </div>
+          <div class="insight-subblock">
+            <div class="subblock-head">
+              <span class="dimension-label">每日首呼开工时段</span>
+              <span id="rhythm-first-call-meta" class="muted"></span>
+            </div>
+            <div id="rhythm-first-call-bars" class="bar-list"></div>
+          </div>
+          <div class="insight-subblock">
+            <div class="subblock-head">
+              <span class="dimension-label">星期维度外呼与接通率（日均）</span>
+              <span id="rhythm-weekday-meta" class="muted"></span>
+            </div>
+            <div id="rhythm-weekdays" class="weekday-list"></div>
+          </div>
+        </article>
+      </div>
+
+      <article class="dashboard-panel insight-panel retention-panel">
+        <div class="panel-heading">
+          <div>
+            <h3>新增、留存与沉默流失</h3>
+            <p>新装拉新转化、次日 / 7 日留存趋势，以及沉默老设备与今日未拨号提醒</p>
+          </div>
+          <div id="retention-alert-tabs" class="segmented-tabs" role="tablist" aria-label="流失与未拨号预警切换">
+            <button type="button" class="segmented-tab active" role="tab" aria-selected="true" data-tab="dormant">沉默流失</button>
+            <button type="button" class="segmented-tab" role="tab" aria-selected="false" data-tab="zero">今日 0 外呼</button>
+          </div>
+        </div>
+        <div id="retention-kpis" class="mini-kpi-grid mini-kpi-grid-4"></div>
+        <div class="retention-body">
+          <div class="insight-subblock">
+            <div class="subblock-head">
+              <span class="dimension-label">近 14 天新增 vs 回访老设备</span>
+              <div class="chart-legend">
+                <span><i class="legend-swatch cohort-new"></i>新增设备</span>
+                <span><i class="legend-swatch cohort-return"></i>回访老设备</span>
+              </div>
+            </div>
+            <div id="retention-cohort-chart" class="cohort-chart"></div>
+          </div>
+          <div class="insight-subblock">
+            <div class="subblock-head">
+              <span id="retention-alert-title" class="dimension-label">沉默流失预警（连续 ≥3 天未上线老设备）</span>
+              <span id="retention-alert-count" class="muted"></span>
+            </div>
+            <div id="retention-alert-list" class="insight-list"></div>
+          </div>
+        </div>
       </article>
     </section>
 

@@ -1982,6 +1982,19 @@ class TelemetryDatabase:
             "latestVersionRate": (latest_version_devices / active_range) if active_range > 0 else 0,
             "mismatchCount": mismatch_count,
         }
+        with self.connection() as db:
+            insights = self._build_dashboard_insights(
+                db,
+                today=today,
+                start=start,
+                days=days,
+                trend_rows=trend_rows,
+                recent=recent,
+                latest_version=latest_version,
+                total_calls=int(call_count or 0),
+                total_unknown=int(calls["unknown"] or 0),
+                mismatch_count=mismatch_count,
+            )
         return {
             "generatedAt": iso_timestamp(),
             "serverDate": today_text,
@@ -1991,7 +2004,407 @@ class TelemetryDatabase:
             "trend": [dict(row) for row in trend_rows],
             "dimensions": dimensions,
             "recent": recent,
+            "insights": insights,
             "notice": "仅统计当前已启用匿名使用统计的安装；IPv6 归属地支持结合设备定位与同网段自学习修正。",
+        }
+
+    def _iso_to_business_dt(self, value: str) -> dt.datetime | None:
+        if not value:
+            return None
+        try:
+            parsed = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        tz = self.business_timezone or (dt.datetime.now().astimezone().tzinfo or dt.timezone.utc)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.timezone.utc)
+        return parsed.astimezone(tz)
+
+    def _build_dashboard_insights(
+        self,
+        db: sqlite3.Connection,
+        *,
+        today: dt.date,
+        start: str,
+        days: int,
+        trend_rows: list[sqlite3.Row],
+        recent: list[dict[str, Any]],
+        latest_version: str,
+        total_calls: int,
+        total_unknown: int,
+        mismatch_count: int,
+    ) -> dict[str, Any]:
+        today_text = today.isoformat()
+        cross_city_start = (today - dt.timedelta(days=6)).isoformat()
+
+        # 1. Quality & Risk Diagnostics
+        cross_city_rows = db.execute(
+            """
+            SELECT install_hash, active_date, location_region
+            FROM installation_days
+            WHERE active_date >= ? AND location_region != ''
+            ORDER BY active_date ASC
+            """,
+            (cross_city_start,),
+        ).fetchall()
+        cities_by_install: dict[str, list[str]] = {}
+        for crow in cross_city_rows:
+            city = crow["location_region"].strip()
+            if not city:
+                continue
+            trail = cities_by_install.setdefault(crow["install_hash"], [])
+            if not trail or trail[-1] != city:
+                trail.append(city)
+        cross_city_map = {
+            h: trail for h, trail in cities_by_install.items() if len(set(trail)) >= 2
+        }
+
+        api_buckets: dict[int, list[int]] = {}
+        ver_buckets: dict[str, list[int]] = {}
+        outdated_count = 0
+        outdated_versions: Counter[str] = Counter()
+        anomalies: list[dict[str, Any]] = []
+
+        for item in recent:
+            dev_calls = int(item.get("call_count") or 0)
+            dev_conn = int(item.get("connected_count") or 0)
+            dev_unk = int(item.get("unknown_count") or 0)
+            dev_dur = int(item.get("total_duration_seconds") or 0)
+            api_ver = int(item.get("android_api") or 0)
+            app_ver = str(item.get("app_version") or "")
+
+            if dev_calls > 0:
+                ab = api_buckets.setdefault(api_ver, [0, 0, 0])
+                ab[0] += dev_calls
+                ab[1] += dev_unk
+                ab[2] += 1
+                vb = ver_buckets.setdefault(app_ver, [0, 0, 0])
+                vb[0] += dev_calls
+                vb[1] += dev_unk
+                vb[2] += 1
+
+            if latest_version and app_ver and app_ver != latest_version:
+                outdated_count += 1
+                outdated_versions[app_ver] += 1
+
+            tags: list[str] = []
+            details: list[str] = []
+            if item.get("location_mismatch"):
+                tags.append("疑似代理IP")
+                details.append(f"IP({item.get('ip_region') or '未知'})与定位({item.get('resolved_region') or '未知'})冲突")
+            if dev_calls >= 10 and (dev_unk / dev_calls) >= 0.15:
+                tags.append("未知率偏高")
+                details.append(f"未知 {dev_unk}/{dev_calls} ({dev_unk * 100 / dev_calls:.1f}%)")
+            if dev_conn >= 5 and (dev_dur / dev_conn) < 10:
+                tags.append("均通极短")
+                details.append(f"接通均长 {dev_dur / dev_conn:.1f}s")
+            city_trail = cross_city_map.get(item["device_key"])
+            if city_trail:
+                tags.append("近7天跨城")
+                details.append(" → ".join(city_trail[-3:]))
+            if tags:
+                anomalies.append(
+                    {
+                        "installation": item["installation"],
+                        "deviceKey": item["device_key"],
+                        "appVersion": app_ver,
+                        "androidApi": api_ver,
+                        "resolvedRegion": item.get("resolved_region") or "未知",
+                        "callCount": dev_calls,
+                        "tags": tags,
+                        "detail": "；".join(details),
+                    }
+                )
+
+        anomalies.sort(key=lambda a: (-len(a["tags"]), -a["callCount"], a["installation"]))
+
+        def format_unknown_breakdown(buckets: dict[Any, list[int]], prefix: str = "") -> list[dict[str, Any]]:
+            items = []
+            for key, (c_total, c_unk, c_devs) in buckets.items():
+                rate = round(c_unk / c_total, 4) if c_total > 0 else 0.0
+                items.append(
+                    {
+                        "label": f"{prefix}{key}",
+                        "calls": c_total,
+                        "unknown": c_unk,
+                        "devices": c_devs,
+                        "unknownRate": rate,
+                    }
+                )
+            items.sort(key=lambda x: (-x["unknownRate"], -x["unknown"], -x["calls"]))
+            return items[:6]
+
+        quality = {
+            "overallUnknownRate": round(total_unknown / total_calls, 4) if total_calls > 0 else 0.0,
+            "unknownCount": total_unknown,
+            "callCount": total_calls,
+            "proxyCount": mismatch_count,
+            "crossCityCount": len(cross_city_map),
+            "outdatedCount": outdated_count,
+            "outdatedVersions": [
+                {"version": v, "count": c} for v, c in outdated_versions.most_common(5)
+            ],
+            "unknownByApi": format_unknown_breakdown(api_buckets, "Android API "),
+            "unknownByVersion": format_unknown_breakdown(ver_buckets, "v"),
+            "anomalies": anomalies[:10],
+        }
+
+        # 2. Agent Work Rhythm & Weekday Patterns
+        loc_ts_rows = db.execute(
+            """
+            SELECT captured_at
+            FROM installation_locations
+            WHERE location_date >= ?
+            """,
+            (start,),
+        ).fetchall()
+        bucket_defs = [
+            ("08:00 前", lambda h: h < 8),
+            ("08–09 点", lambda h: h == 8),
+            ("09–10 点", lambda h: h == 9),
+            ("10–11 点", lambda h: h == 10),
+            ("11–12 点", lambda h: h == 11),
+            ("12–14 点", lambda h: 12 <= h <= 13),
+            ("14:00 后", lambda h: h >= 14),
+        ]
+        bucket_counts = [0] * len(bucket_defs)
+        first_call_minutes: list[int] = []
+        for lrow in loc_ts_rows:
+            local_dt = self._iso_to_business_dt(lrow["captured_at"])
+            if local_dt is None:
+                continue
+            first_call_minutes.append(local_dt.hour * 60 + local_dt.minute)
+            for idx, (_, pred) in enumerate(bucket_defs):
+                if pred(local_dt.hour):
+                    bucket_counts[idx] += 1
+                    break
+        median_first_call = ""
+        if first_call_minutes:
+            first_call_minutes.sort()
+            med = first_call_minutes[len(first_call_minutes) // 2]
+            median_first_call = f"{med // 60:02d}:{med % 60:02d}"
+
+        weekday_names = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
+        weekday_stats = [
+            {"weekday": i, "label": weekday_names[i], "days": 0, "calls": 0, "connected": 0, "notConnected": 0, "duration": 0}
+            for i in range(7)
+        ]
+        for trow in trend_rows:
+            try:
+                wd = dt.date.fromisoformat(trow["date"]).weekday()
+            except ValueError:
+                continue
+            ws = weekday_stats[wd]
+            ws["days"] += 1
+            ws["calls"] += int(trow["calls"] or 0)
+            ws["connected"] += int(trow["connected"] or 0)
+            ws["notConnected"] += int(trow["not_connected"] or 0)
+            ws["duration"] += int(trow["duration"] or 0)
+
+        weekdays_out: list[dict[str, Any]] = []
+        for ws in weekday_stats:
+            denom = ws["connected"] + ws["notConnected"]
+            day_cnt = ws["days"]
+            weekdays_out.append(
+                {
+                    "weekday": ws["weekday"],
+                    "label": ws["label"],
+                    "dayCount": day_cnt,
+                    "totalCalls": ws["calls"],
+                    "avgCalls": round(ws["calls"] / day_cnt, 1) if day_cnt > 0 else 0.0,
+                    "connected": ws["connected"],
+                    "notConnected": ws["notConnected"],
+                    "connectionRate": round(ws["connected"] / denom, 4) if denom > 0 else 0.0,
+                    "avgDurationSeconds": round(ws["duration"] / ws["connected"], 1) if ws["connected"] > 0 else 0.0,
+                }
+            )
+        peak_calls_wd = max(weekdays_out, key=lambda w: w["avgCalls"], default=None)
+        if peak_calls_wd and peak_calls_wd["avgCalls"] <= 0:
+            peak_calls_wd = None
+        rate_candidates = [w for w in weekdays_out if (w["connected"] + w["notConnected"]) >= 5]
+        if not rate_candidates:
+            rate_candidates = [w for w in weekdays_out if (w["connected"] + w["notConnected"]) > 0]
+        best_rate_wd = max(rate_candidates, key=lambda w: w["connectionRate"], default=None)
+
+        rhythm = {
+            "firstCallSamples": len(first_call_minutes),
+            "medianFirstCallTime": median_first_call,
+            "firstCallBuckets": [
+                {"label": label, "count": bucket_counts[idx]}
+                for idx, (label, _) in enumerate(bucket_defs)
+            ],
+            "weekdays": weekdays_out,
+            "peakCallsWeekday": peak_calls_wd["label"] if peak_calls_wd else "",
+            "bestRateWeekday": best_rate_wd["label"] if best_rate_wd else "",
+            "bestRateValue": best_rate_wd["connectionRate"] if best_rate_wd else 0.0,
+        }
+
+        # 3. Acquisition, Retention & Dormancy
+        install_rows = db.execute(
+            "SELECT install_hash, first_seen_at, last_seen_at FROM installations"
+        ).fetchall()
+        day_activity_rows = db.execute(
+            """
+            SELECT install_hash, active_date
+            FROM installation_days
+            """
+        ).fetchall()
+        active_dates_by_install: dict[str, set[str]] = {}
+        for arow in day_activity_rows:
+            active_dates_by_install.setdefault(arow["install_hash"], set()).add(arow["active_date"])
+
+        call_totals_rows = db.execute(
+            """
+            SELECT install_hash,
+                   SUM(CASE WHEN metric_date = ? THEN call_count ELSE 0 END) AS calls_today,
+                   SUM(call_count) AS calls_total
+            FROM daily_call_metrics
+            GROUP BY install_hash
+            """,
+            (today_text,),
+        ).fetchall()
+        calls_today_by_install: dict[str, int] = {}
+        calls_total_by_install: dict[str, int] = {}
+        for mrow in call_totals_rows:
+            calls_today_by_install[mrow["install_hash"]] = int(mrow["calls_today"] or 0)
+            calls_total_by_install[mrow["install_hash"]] = int(mrow["calls_total"] or 0)
+
+        cohort_date_by_install: dict[str, dt.date] = {}
+        for irow in install_rows:
+            ih = irow["install_hash"]
+            first_dt = self._iso_to_business_dt(irow["first_seen_at"])
+            first_d = first_dt.date() if first_dt is not None else None
+            seen_dates = active_dates_by_install.get(ih)
+            if seen_dates:
+                try:
+                    earliest_seen = dt.date.fromisoformat(min(seen_dates))
+                    first_d = earliest_seen if first_d is None else min(first_d, earliest_seen)
+                except ValueError:
+                    pass
+            if first_d is not None:
+                cohort_date_by_install[ih] = first_d
+
+        start_date_obj = dt.date.fromisoformat(start)
+        day1_cutoff = today - dt.timedelta(days=1)
+        day7_cutoff = today - dt.timedelta(days=7)
+
+        new_today = 0
+        new_range = 0
+        new_with_calls = 0
+        day1_eligible = 0
+        day1_retained = 0
+        day7_eligible = 0
+        day7_retained = 0
+
+        for ih, cohort_d in cohort_date_by_install.items():
+            if cohort_d == today:
+                new_today += 1
+            if start_date_obj <= cohort_d <= today:
+                new_range += 1
+                if calls_total_by_install.get(ih, 0) > 0:
+                    new_with_calls += 1
+            seen_dates = active_dates_by_install.get(ih, set())
+            if start_date_obj <= cohort_d <= day1_cutoff:
+                day1_eligible += 1
+                next_day_str = (cohort_d + dt.timedelta(days=1)).isoformat()
+                if next_day_str in seen_dates:
+                    day1_retained += 1
+            if start_date_obj <= cohort_d <= day7_cutoff:
+                day7_eligible += 1
+                window_strs = {
+                    (cohort_d + dt.timedelta(days=offset)).isoformat() for offset in range(1, 8)
+                }
+                if seen_dates & window_strs:
+                    day7_retained += 1
+
+        cohort_days = min(days, 14)
+        cohort_start = today - dt.timedelta(days=cohort_days - 1)
+        daily_cohort: list[dict[str, Any]] = []
+        for offset in range(cohort_days):
+            d_obj = cohort_start + dt.timedelta(days=offset)
+            d_str = d_obj.isoformat()
+            d_new = 0
+            d_ret = 0
+            for ih, seen_set in active_dates_by_install.items():
+                if d_str not in seen_set:
+                    continue
+                c_d = cohort_date_by_install.get(ih)
+                if c_d == d_obj:
+                    d_new += 1
+                else:
+                    d_ret += 1
+            daily_cohort.append(
+                {"date": d_str, "newDevices": d_new, "returningDevices": d_ret}
+            )
+
+        recent_by_key = {item["device_key"]: item for item in recent}
+        today_zero_calls: list[dict[str, Any]] = []
+        dormant_devices: list[dict[str, Any]] = []
+        dormant_cutoff_str = (today - dt.timedelta(days=3)).isoformat()
+
+        for ih, seen_set in active_dates_by_install.items():
+            if not seen_set:
+                continue
+            latest_active = max(seen_set)
+            rec = recent_by_key.get(ih)
+            short_id = ih[:10]
+            app_ver = rec["app_version"] if rec else ""
+            region = (rec["resolved_region"] if rec else "") or "未知"
+            last_seen_ts = rec["last_seen_at"] if rec else ""
+
+            if today_text in seen_set and calls_today_by_install.get(ih, 0) == 0:
+                today_zero_calls.append(
+                    {
+                        "installation": short_id,
+                        "deviceKey": ih,
+                        "appVersion": app_ver,
+                        "resolvedRegion": region,
+                        "lastSeenAt": last_seen_ts,
+                    }
+                )
+            elif len(seen_set) >= 2 and latest_active <= dormant_cutoff_str:
+                try:
+                    dormant_days = (today - dt.date.fromisoformat(latest_active)).days
+                except ValueError:
+                    dormant_days = 0
+                dormant_devices.append(
+                    {
+                        "installation": short_id,
+                        "deviceKey": ih,
+                        "appVersion": app_ver,
+                        "resolvedRegion": region,
+                        "lastActiveDate": latest_active,
+                        "dormantDays": dormant_days,
+                        "activeDays": len(seen_set),
+                        "totalCalls": calls_total_by_install.get(ih, 0),
+                    }
+                )
+
+        today_zero_calls.sort(key=lambda x: x["lastSeenAt"], reverse=True)
+        dormant_devices.sort(key=lambda x: (x["dormantDays"], -x["totalCalls"]))
+
+        retention = {
+            "newToday": new_today,
+            "newRange": new_range,
+            "newWithCalls": new_with_calls,
+            "newConversionRate": round(new_with_calls / new_range, 4) if new_range > 0 else 0.0,
+            "day1Eligible": day1_eligible,
+            "day1Retained": day1_retained,
+            "day1Rate": round(day1_retained / day1_eligible, 4) if day1_eligible > 0 else 0.0,
+            "day7Eligible": day7_eligible,
+            "day7Retained": day7_retained,
+            "day7Rate": round(day7_retained / day7_eligible, 4) if day7_eligible > 0 else 0.0,
+            "dailyCohort": daily_cohort,
+            "todayZeroCallCount": len(today_zero_calls),
+            "todayZeroCalls": today_zero_calls[:10],
+            "dormantCount": len(dormant_devices),
+            "dormantDevices": dormant_devices[:10],
+        }
+
+        return {
+            "quality": quality,
+            "rhythm": rhythm,
+            "retention": retention,
         }
 
 

@@ -142,7 +142,7 @@ assert.ok(Math.abs(roundTripShanghai[1] - 121.473701) < 0.0001);
 
 const document = dom.window.document;
 assert.equal(document.querySelectorAll('.metric-card').length, 8);
-assert.equal(document.querySelectorAll('.section-nav a').length, 5);
+assert.equal(document.querySelectorAll('.section-nav a').length, 6);
 assert.equal(document.querySelectorAll('.trend-svg rect.bar').length, 30);
 assert.equal(document.querySelectorAll('.trend-svg rect.bar-connected').length, 30);
 assert.equal(document.querySelectorAll('.trend-svg .gridline').length, 5);
@@ -790,5 +790,68 @@ assert.match(overviewCards[1].textContent, /昨日 768 通/);
 assert.match(overviewCards[1].textContent, /今日接通 75 通/);
 assert.equal(overviewCards[2].querySelector('.metric-delta'), null);
 assert.match(overviewCards[3].querySelector('.metric-delta').title, /前一个 30 天窗口/);
+
+// Verify operational insights panels render quality, rhythm, and retention blocks
+dom.window.eval(`renderInsights(${JSON.stringify({
+  rangeDays: 30,
+  insights: {
+    quality: {
+      overallUnknownRate: 0.16,
+      unknownCount: 16,
+      callCount: 100,
+      proxyCount: 1,
+      crossCityCount: 1,
+      outdatedCount: 2,
+      outdatedVersions: [{ version: '0.7.7', count: 2 }],
+      unknownByApi: [{ label: 'Android API 35', calls: 100, unknown: 16, devices: 5, unknownRate: 0.16 }],
+      unknownByVersion: [{ label: 'v0.7.10', calls: 100, unknown: 16, devices: 5, unknownRate: 0.16 }],
+      anomalies: [{
+        installation: 'anom123456',
+        deviceKey: 'anom1234560000000000000000000000000000000000000000000000000001',
+        appVersion: '0.7.10',
+        androidApi: 35,
+        resolvedRegion: '江苏省 徐州市',
+        callCount: 40,
+        tags: ['疑似代理IP', '未知率偏高'],
+        detail: 'IP与定位冲突',
+      }],
+    },
+    rhythm: {
+      firstCallSamples: 12,
+      medianFirstCallTime: '09:18',
+      firstCallBuckets: [{ label: '09–10 点', count: 8 }, { label: '10–11 点', count: 4 }],
+      weekdays: [
+        { weekday: 0, label: '周一', dayCount: 4, totalCalls: 200, avgCalls: 50, connected: 100, notConnected: 80, connectionRate: 0.5556, avgDurationSeconds: 70 },
+        { weekday: 1, label: '周二', dayCount: 4, totalCalls: 320, avgCalls: 80, connected: 180, notConnected: 100, connectionRate: 0.6429, avgDurationSeconds: 85 },
+      ],
+      peakCallsWeekday: '周二',
+      bestRateWeekday: '周二',
+      bestRateValue: 0.6429,
+    },
+    retention: {
+      newToday: 2,
+      newRange: 10,
+      newWithCalls: 7,
+      newConversionRate: 0.7,
+      day1Eligible: 8,
+      day1Retained: 6,
+      day1Rate: 0.75,
+      day7Eligible: 5,
+      day7Retained: 4,
+      day7Rate: 0.8,
+      dailyCohort: [{ date: '2026-12-29', newDevices: 1, returningDevices: 9 }, { date: '2026-12-30', newDevices: 2, returningDevices: 8 }],
+      todayZeroCallCount: 1,
+      todayZeroCalls: [{ installation: 'zero123456', deviceKey: 'zero1234560000000000000000000000000000000000000000000000000001', appVersion: '0.7.10', resolvedRegion: '江苏省 徐州市', lastSeenAt: '2026-12-30T01:00:00Z' }],
+      dormantCount: 1,
+      dormantDevices: [{ installation: 'dorm123456', deviceKey: 'dorm1234560000000000000000000000000000000000000000000000000001', appVersion: '0.7.7', resolvedRegion: '江苏省 南京市', lastActiveDate: '2026-12-25', dormantDays: 5, activeDays: 4, totalCalls: 120 }],
+    },
+  },
+})})`);
+assert.match(document.querySelector('#quality-kpis').textContent, /16\.0%/);
+assert.match(document.querySelector('#quality-anomalies').textContent, /anom123456/);
+assert.match(document.querySelector('#rhythm-highlight').textContent, /中位首呼 09:18/);
+assert.match(document.querySelector('#rhythm-weekdays').textContent, /周二/);
+assert.match(document.querySelector('#retention-kpis').textContent, /75\.0%/);
+assert.match(document.querySelector('#retention-alert-list').textContent, /沉默 5 天/);
 
 console.log('Dashboard DOM rendering passed');

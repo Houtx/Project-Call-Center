@@ -1280,6 +1280,126 @@ class TelemetryServerTest(unittest.TestCase):
             finally:
                 ip_geo.close()
 
+    def test_dashboard_insights_quality_rhythm_and_retention(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            db_path = Path(directory) / "insights.sqlite3"
+            v4_db = Path(directory) / "v4.xdb"
+            geo_path = Path(directory) / "prefectures.json"
+            build_synthetic_prefectures(geo_path)
+            build_synthetic_xdb(
+                v4_db,
+                4,
+                [
+                    ("203.0.113.0/24", "中国|江苏省|徐州市|中国电信|CN"),
+                    ("198.51.100.0/24", "中国|江苏省|南京市|中国电信|CN"),
+                ],
+            )
+            ip_geo = IpGeoResolver(v4_db, None)
+            city_geo = CityGeoResolver(geo_path)
+            try:
+                database = TelemetryDatabase(
+                    db_path,
+                    b"identifier-secret",
+                    30,
+                    encode_password("initial administrator password"),
+                    ip_geo=ip_geo,
+                    city_geo=city_geo,
+                    business_timezone=ZoneInfo("Asia/Shanghai"),
+                )
+                today = business_today(ZoneInfo("Asia/Shanghai"))
+                d_5 = (today - dt.timedelta(days=5)).isoformat()
+                d_4 = (today - dt.timedelta(days=4)).isoformat()
+                d_1 = (today - dt.timedelta(days=1)).isoformat()
+                d_0 = today.isoformat()
+
+                # Device A: active 5 days ago & 4 days ago (day-1 retained, now dormant >= 3 days), old version 0.7.5
+                dev_a = "11111111-1111-4111-8111-111111111111"
+                for d_str, calls in ((d_5, 10), (d_4, 12)):
+                    pa = payload(dev_a)
+                    pa["date"] = d_str
+                    pa["appVersion"] = "0.7.5"
+                    pa["dailyMetrics"] = [{
+                        "date": d_str, "mode": "offline", "callCount": calls,
+                        "connectedCount": 6, "notConnectedCount": 4, "unknownCount": calls - 10,
+                        "totalDurationSeconds": 300,
+                    }]
+                    pa["locations"] = [{
+                        "date": d_str, "latitudeE7": 346_800_000, "longitudeE7": 1_166_200_000,
+                        "accuracyMeters": 25.0, "capturedAt": f"{d_str}T01:20:00Z",  # 09:20 CST
+                    }]
+                    database.ingest(
+                        validate_payload(pa, today=dt.date.fromisoformat(d_str)),
+                        "203.0.113.10",
+                        "CN",
+                    )
+
+                # Device B: cross-city (Xuzhou yesterday -> Nanjing today), high unknown rate, proxy IPv4 today
+                dev_b = "22222222-2222-4222-8222-222222222222"
+                pb1 = payload(dev_b)
+                pb1["date"] = d_1
+                pb1["appVersion"] = "0.7.10"
+                pb1["dailyMetrics"] = [{
+                    "date": d_1, "mode": "offline", "callCount": 10,
+                    "connectedCount": 5, "notConnectedCount": 3, "unknownCount": 2,
+                    "totalDurationSeconds": 40,
+                }]
+                pb1["locations"] = [{
+                    "date": d_1, "latitudeE7": 346_800_000, "longitudeE7": 1_166_200_000,
+                    "accuracyMeters": 20.0, "capturedAt": f"{d_1}T01:40:00Z",  # 09:40 CST
+                }]
+                database.ingest(validate_payload(pb1, today=today), "203.0.113.20", "CN")
+
+                pb2 = payload(dev_b)
+                pb2["date"] = d_0
+                pb2["appVersion"] = "0.7.10"
+                pb2["dailyMetrics"] = [{
+                    "date": d_0, "mode": "offline", "callCount": 10,
+                    "connectedCount": 5, "notConnectedCount": 1, "unknownCount": 4,
+                    "totalDurationSeconds": 35,
+                }]
+                pb2["locations"] = [{
+                    "date": d_0, "latitudeE7": 320_600_000, "longitudeE7": 1_188_000_000,
+                    "accuracyMeters": 20.0, "capturedAt": f"{d_0}T02:15:00Z",  # 10:15 CST
+                }]
+                database.ingest(validate_payload(pb2, today=today), "203.0.113.20", "CN")
+
+                # Device C: new today with 0 calls
+                dev_c = "33333333-3333-4333-8333-333333333333"
+                pc = payload(dev_c)
+                pc["date"] = d_0
+                pc["appVersion"] = "0.7.10"
+                pc["dailyMetrics"] = []
+                pc["locations"] = []
+                database.ingest(validate_payload(pc, today=today), "198.51.100.30", "CN")
+
+                dash = database.dashboard(30)
+                insights = dash["insights"]
+                q = insights["quality"]
+                self.assertEqual(1, q["proxyCount"])
+                self.assertEqual(1, q["crossCityCount"])
+                self.assertEqual(1, q["outdatedCount"])
+                self.assertGreater(q["overallUnknownRate"], 0.1)
+                self.assertTrue(any("近7天跨城" in a["tags"] and "疑似代理IP" in a["tags"] and "未知率偏高" in a["tags"] and "均通极短" in a["tags"] for a in q["anomalies"]))
+
+                rhythm = insights["rhythm"]
+                self.assertEqual(4, rhythm["firstCallSamples"])
+                self.assertTrue(rhythm["medianFirstCallTime"].startswith(("09:", "10:")))
+                self.assertEqual(7, len(rhythm["weekdays"]))
+                self.assertTrue(bool(rhythm["peakCallsWeekday"]))
+
+                ret = insights["retention"]
+                self.assertEqual(1, ret["newToday"])
+                self.assertEqual(3, ret["newRange"])
+                self.assertEqual(2, ret["newWithCalls"])
+                self.assertEqual(2, ret["day1Eligible"])
+                self.assertEqual(2, ret["day1Retained"])
+                self.assertAlmostEqual(1.0, ret["day1Rate"])
+                self.assertEqual(1, ret["dormantCount"])
+                self.assertEqual(1, ret["todayZeroCallCount"])
+                self.assertEqual(14, len(ret["dailyCohort"]))
+            finally:
+                ip_geo.close()
+
     def test_legacy_db_migration_and_historical_subnet_learning(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             db_path = Path(directory) / "legacy_geo.sqlite3"

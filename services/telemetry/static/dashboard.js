@@ -1899,6 +1899,7 @@ async function load() {
     }
     renderMetrics(data);
     renderTrend(data.trend);
+    if (data.insights) renderInsights(data);
     renderBars('versions', data.dimensions.versions);
     renderBars('android', data.dimensions.androidVersions, (value) => `Android API ${value}`);
     renderBars('ip-regions', data.dimensions.ipRegions || []);
@@ -2248,6 +2249,458 @@ announcementEditForm.addEventListener('submit', async (event) => {
   }
 });
 
+let lastInsightsData = null;
+let activeQualityDim = 'api';
+let activeRetentionAlertTab = 'dormant';
+
+function createMiniKpi(label, value, note, options = {}) {
+  const node = document.createElement(options.onClick ? 'button' : 'div');
+  if (options.onClick) node.type = 'button';
+  node.className = `mini-kpi${options.tone ? ` is-${options.tone}` : ''}${options.onClick ? ' is-clickable' : ''}`;
+  const l = document.createElement('span');
+  l.className = 'mini-kpi-label';
+  l.textContent = label;
+  const v = document.createElement('strong');
+  v.className = 'mini-kpi-value';
+  v.textContent = value;
+  const n = document.createElement('small');
+  n.className = 'mini-kpi-note';
+  n.textContent = note;
+  n.title = options.noteTitle || note;
+  node.append(l, v, n);
+  if (options.onClick) node.addEventListener('click', options.onClick);
+  return node;
+}
+
+function createInsightDeviceButton(deviceKey, installation) {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'install-locate-btn cell-mono';
+  btn.textContent = installation;
+  btn.title = `在地图上查看设备 ${installation} 的定位与轨迹`;
+  btn.addEventListener('click', () => {
+    if (typeof locateDeviceFromTable === 'function') {
+      locateDeviceFromTable(deviceKey || installation, installation);
+    }
+  });
+  return btn;
+}
+
+function renderQualityUnknownBars(quality) {
+  const container = byId('quality-unknown-bars');
+  if (!container) return;
+  const rows = activeQualityDim === 'version' ? (quality.unknownByVersion || []) : (quality.unknownByApi || []);
+  if (!rows.length) {
+    container.replaceChildren(Object.assign(document.createElement('p'), { className: 'muted', textContent: '当前时段暂无外呼数据' }));
+    return;
+  }
+  const maxRate = Math.max(0.05, ...rows.map((r) => numeric(r.unknownRate)));
+  const nodes = rows.map((row) => {
+    const rate = numeric(row.unknownRate);
+    const pct = rate * 100;
+    const el = document.createElement('div');
+    el.className = 'bar-row';
+    el.tabIndex = 0;
+    const label = document.createElement('span');
+    label.textContent = row.label;
+    label.title = row.label;
+    const track = document.createElement('span');
+    track.className = 'bar-track';
+    const fill = document.createElement('span');
+    fill.className = `bar-fill${rate >= 0.2 ? ' is-danger' : rate >= 0.1 ? ' is-warn' : ''}`;
+    fill.style.width = `${Math.max(0, Math.min(100, (rate / maxRate) * 100))}%`;
+    track.append(fill);
+    const valueGroup = document.createElement('span');
+    valueGroup.className = 'bar-value-group';
+    const strong = document.createElement('strong');
+    strong.textContent = `${pct.toFixed(1)}%`;
+    const sub = document.createElement('span');
+    sub.className = 'bar-pct';
+    sub.textContent = `${number.format(row.unknown)}/${number.format(row.calls)}`;
+    valueGroup.append(strong, sub);
+    bindChartTooltip(el, [
+      row.label,
+      `未知结果占比：${pct.toFixed(1)}%`,
+      `未知 ${number.format(row.unknown)} 通 / 总外呼 ${number.format(row.calls)} 通`,
+      `涉及活跃设备：${number.format(row.devices)} 台`,
+    ]);
+    el.append(label, track, valueGroup);
+    return el;
+  });
+  container.replaceChildren(...nodes);
+}
+
+function renderQualityPanel(quality) {
+  const kpiWrap = byId('quality-kpis');
+  if (!kpiWrap) return;
+  const unkRate = numeric(quality.overallUnknownRate);
+  const proxyCount = numeric(quality.proxyCount);
+  const crossCityCount = numeric(quality.crossCityCount);
+  const outdatedCount = numeric(quality.outdatedCount);
+
+  const outdatedSummary = (quality.outdatedVersions || [])
+    .map((v) => `v${v.version}(${v.count})`)
+    .join(' · ');
+  const outdatedNoteEl = byId('quality-outdated-note');
+  if (outdatedNoteEl) {
+    outdatedNoteEl.textContent = outdatedSummary ? `旧版本：${outdatedSummary}` : '全部已升至最新版';
+  }
+
+  kpiWrap.replaceChildren(
+    createMiniKpi(
+      '未知结果占比',
+      `${(unkRate * 100).toFixed(1)}%`,
+      `未知 ${number.format(quality.unknownCount)} / ${number.format(quality.callCount)} 通`,
+      { tone: unkRate >= 0.2 ? 'danger' : unkRate >= 0.1 ? 'warn' : '' },
+    ),
+    createMiniKpi(
+      '疑似代理 IP',
+      `${number.format(proxyCount)} 台`,
+      proxyCount > 0 ? '点击筛选下方活跃设备' : 'IP 与定位均一致',
+      {
+        tone: proxyCount > 0 ? 'danger' : '',
+        onClick: proxyCount > 0
+          ? () => {
+            const filter = byId('recent-status-filter');
+            if (filter) {
+              filter.value = 'mismatch';
+              recentPage = 1;
+              renderFilteredRecent();
+            }
+            const sec = byId('recent-section');
+            if (sec && typeof sec.scrollIntoView === 'function') {
+              sec.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            }
+          }
+          : null,
+      },
+    ),
+    createMiniKpi(
+      '近 7 天跨城异动',
+      `${number.format(crossCityCount)} 台`,
+      crossCityCount > 0 ? '定位城市出现跨城变化' : '近期定位城市稳定',
+      { tone: crossCityCount > 0 ? 'warn' : '' },
+    ),
+    createMiniKpi(
+      '滞后旧版本',
+      `${number.format(outdatedCount)} 台`,
+      outdatedSummary || '全部活跃设备为最新版',
+      { tone: outdatedCount > 0 ? 'warn' : '' },
+    ),
+  );
+
+  renderQualityUnknownBars(quality);
+
+  const anomalies = quality.anomalies || [];
+  const countEl = byId('quality-anomaly-count');
+  if (countEl) countEl.textContent = anomalies.length ? `命中 ${anomalies.length} 台` : '状态正常';
+  const listEl = byId('quality-anomalies');
+  if (!listEl) return;
+  if (!anomalies.length) {
+    listEl.replaceChildren(Object.assign(document.createElement('p'), {
+      className: 'insight-empty',
+      textContent: '当前时段未发现显著异常设备',
+    }));
+    return;
+  }
+  const rows = anomalies.map((item) => {
+    const row = document.createElement('div');
+    row.className = 'insight-row';
+    const main = document.createElement('div');
+    main.className = 'insight-row-main';
+    const top = document.createElement('div');
+    top.className = 'insight-row-top';
+    top.append(createInsightDeviceButton(item.deviceKey, item.installation));
+    (item.tags || []).forEach((tag) => {
+      const badge = document.createElement('span');
+      badge.className = `region-badge ${tag === '疑似代理IP' || tag === '未知率偏高' ? 'proxy' : 'subnet'}`;
+      badge.textContent = tag;
+      top.append(badge);
+    });
+    const detail = document.createElement('span');
+    detail.className = 'insight-row-detail';
+    detail.textContent = item.detail;
+    detail.title = item.detail;
+    main.append(top, detail);
+    const meta = document.createElement('span');
+    meta.className = 'insight-row-meta';
+    meta.textContent = `v${item.appVersion} · ${number.format(item.callCount)}通`;
+    row.append(main, meta);
+    return row;
+  });
+  listEl.replaceChildren(...rows);
+}
+
+function renderRhythmPanel(rhythm) {
+  const highlight = byId('rhythm-highlight');
+  if (highlight) {
+    if (rhythm.medianFirstCallTime) {
+      highlight.textContent = `中位首呼 ${rhythm.medianFirstCallTime}`;
+      highlight.hidden = false;
+    } else {
+      highlight.hidden = true;
+    }
+  }
+  const fcMeta = byId('rhythm-first-call-meta');
+  if (fcMeta) {
+    fcMeta.textContent = rhythm.firstCallSamples
+      ? `样本 ${number.format(rhythm.firstCallSamples)} 次首呼${rhythm.medianFirstCallTime ? ` · 中位数 ${rhythm.medianFirstCallTime}` : ''}`
+      : '暂无首呼时间样本';
+  }
+  const fcBars = (rhythm.firstCallBuckets || []).map((b) => ({ label: b.label, value: b.count }));
+  renderBars('rhythm-first-call-bars', fcBars);
+
+  const wdMeta = byId('rhythm-weekday-meta');
+  if (wdMeta) {
+    const parts = [];
+    if (rhythm.peakCallsWeekday) parts.push(`外呼峰值：${rhythm.peakCallsWeekday}`);
+    if (rhythm.bestRateWeekday) parts.push(`最佳接通：${rhythm.bestRateWeekday} (${(numeric(rhythm.bestRateValue) * 100).toFixed(1)}%)`);
+    wdMeta.textContent = parts.join(' · ') || '暂无外呼数据';
+  }
+
+  const wdContainer = byId('rhythm-weekdays');
+  if (!wdContainer) return;
+  const weekdays = rhythm.weekdays || [];
+  const maxAvg = Math.max(1, ...weekdays.map((w) => numeric(w.avgCalls)));
+  const wdNodes = weekdays.map((w) => {
+    const isPeak = Boolean(rhythm.peakCallsWeekday && w.label === rhythm.peakCallsWeekday);
+    const isBest = Boolean(rhythm.bestRateWeekday && w.label === rhythm.bestRateWeekday);
+    const row = document.createElement('div');
+    row.className = `weekday-row${isPeak ? ' is-peak-calls' : ''}${isBest ? ' is-best-rate' : ''}`;
+    row.tabIndex = 0;
+    const name = document.createElement('span');
+    name.className = 'weekday-name';
+    name.textContent = w.label;
+    const track = document.createElement('span');
+    track.className = 'bar-track';
+    const fill = document.createElement('span');
+    fill.className = 'bar-fill';
+    fill.style.width = `${Math.max(0, Math.min(100, (numeric(w.avgCalls) / maxAvg) * 100))}%`;
+    track.append(fill);
+    const calls = document.createElement('span');
+    calls.className = 'weekday-calls';
+    calls.textContent = `${number.format(Math.round(numeric(w.avgCalls)))} /日`;
+    const rate = document.createElement('span');
+    rate.className = 'weekday-rate';
+    rate.textContent = `${(numeric(w.connectionRate) * 100).toFixed(1)}%`;
+    bindChartTooltip(row, [
+      `${w.label}（时段内共 ${w.dayCount} 天）`,
+      `日均外呼：${numeric(w.avgCalls).toFixed(1)} 通（累计 ${number.format(w.totalCalls)} 通）`,
+      `有效接通率：${(numeric(w.connectionRate) * 100).toFixed(1)}%（接通 ${number.format(w.connected)} / 未接 ${number.format(w.notConnected)}）`,
+      `平均通话时长：${duration(w.avgDurationSeconds)}`,
+    ]);
+    row.append(name, track, calls, rate);
+    return row;
+  });
+  wdContainer.replaceChildren(...wdNodes);
+}
+
+function renderRetentionAlertList(retention) {
+  const titleEl = byId('retention-alert-title');
+  const countEl = byId('retention-alert-count');
+  const listEl = byId('retention-alert-list');
+  if (!listEl) return;
+
+  if (activeRetentionAlertTab === 'zero') {
+    const items = retention.todayZeroCalls || [];
+    if (titleEl) titleEl.textContent = '今日已上线但 0 外呼设备';
+    if (countEl) countEl.textContent = `共 ${number.format(retention.todayZeroCallCount || 0)} 台`;
+    if (!items.length) {
+      listEl.replaceChildren(Object.assign(document.createElement('p'), {
+        className: 'insight-empty',
+        textContent: '今日活跃设备均已产生外呼记录',
+      }));
+      return;
+    }
+    listEl.replaceChildren(...items.map((item) => {
+      const row = document.createElement('div');
+      row.className = 'insight-row';
+      const main = document.createElement('div');
+      main.className = 'insight-row-main';
+      const top = document.createElement('div');
+      top.className = 'insight-row-top';
+      top.append(createInsightDeviceButton(item.deviceKey, item.installation));
+      if (item.appVersion) {
+        const vb = document.createElement('span');
+        vb.className = 'region-badge';
+        vb.textContent = `v${item.appVersion}`;
+        top.append(vb);
+      }
+      const detail = document.createElement('span');
+      detail.className = 'insight-row-detail';
+      detail.textContent = item.resolvedRegion || '未知';
+      main.append(top, detail);
+      const meta = document.createElement('span');
+      meta.className = 'insight-row-meta';
+      meta.textContent = item.lastSeenAt ? dateTime.format(new Date(item.lastSeenAt)) : '今日活跃';
+      row.append(main, meta);
+      return row;
+    }));
+    return;
+  }
+
+  const items = retention.dormantDevices || [];
+  if (titleEl) titleEl.textContent = '沉默流失预警（曾活跃 ≥2 天且连续 ≥3 天未上线）';
+  if (countEl) countEl.textContent = `共 ${number.format(retention.dormantCount || 0)} 台`;
+  if (!items.length) {
+    listEl.replaceChildren(Object.assign(document.createElement('p'), {
+      className: 'insight-empty',
+      textContent: '暂无连续 3 天以上未上线的老活跃设备',
+    }));
+    return;
+  }
+  listEl.replaceChildren(...items.map((item) => {
+    const row = document.createElement('div');
+    row.className = 'insight-row';
+    const main = document.createElement('div');
+    main.className = 'insight-row-main';
+    const top = document.createElement('div');
+    top.className = 'insight-row-top';
+    top.append(createInsightDeviceButton(item.deviceKey, item.installation));
+    const dormBadge = document.createElement('span');
+    dormBadge.className = 'region-badge proxy';
+    dormBadge.textContent = `沉默 ${item.dormantDays} 天`;
+    top.append(dormBadge);
+    const detail = document.createElement('span');
+    detail.className = 'insight-row-detail';
+    detail.textContent = `${item.resolvedRegion || '未知'} · 最后活跃 ${item.lastActiveDate} · 曾活跃 ${item.activeDays} 天`;
+    main.append(top, detail);
+    const meta = document.createElement('span');
+    meta.className = 'insight-row-meta';
+    meta.textContent = `累计 ${number.format(item.totalCalls)} 通`;
+    row.append(main, meta);
+    return row;
+  }));
+}
+
+function renderRetentionPanel(retention, rangeDays) {
+  const kpiWrap = byId('retention-kpis');
+  if (kpiWrap) {
+    const convRate = numeric(retention.newConversionRate);
+    const d1Rate = numeric(retention.day1Rate);
+    const d7Rate = numeric(retention.day7Rate);
+    kpiWrap.replaceChildren(
+      createMiniKpi(
+        `近 ${rangeDays} 天新增安装`,
+        `${number.format(retention.newRange)} 台`,
+        `今日新增 ${number.format(retention.newToday)} 台`,
+      ),
+      createMiniKpi(
+        '新装外呼转化率',
+        retention.newRange > 0 ? `${(convRate * 100).toFixed(1)}%` : '--',
+        `${number.format(retention.newWithCalls)} / ${number.format(retention.newRange)} 台已产生外呼`,
+      ),
+      createMiniKpi(
+        '次日留存率',
+        retention.day1Eligible > 0 ? `${(d1Rate * 100).toFixed(1)}%` : '--',
+        `次日回访 ${number.format(retention.day1Retained)} / ${number.format(retention.day1Eligible)} 台`,
+      ),
+      createMiniKpi(
+        '7 日留存率',
+        retention.day7Eligible > 0 ? `${(d7Rate * 100).toFixed(1)}%` : '--',
+        `7 日内回访 ${number.format(retention.day7Retained)} / ${number.format(retention.day7Eligible)} 台`,
+      ),
+    );
+  }
+
+  const chart = byId('retention-cohort-chart');
+  if (chart) {
+    const cohort = retention.dailyCohort || [];
+    const maxTotal = Math.max(1, ...cohort.map((c) => numeric(c.newDevices) + numeric(c.returningDevices)));
+    const cols = cohort.map((c) => {
+      const nNew = numeric(c.newDevices);
+      const nRet = numeric(c.returningDevices);
+      const total = nNew + nRet;
+      const col = document.createElement('div');
+      col.className = 'cohort-col';
+      col.tabIndex = 0;
+      const stack = document.createElement('div');
+      stack.className = 'cohort-stack';
+      if (nRet > 0) {
+        const retBar = document.createElement('span');
+        retBar.className = 'cohort-bar-return';
+        retBar.style.height = `${Math.max(4, Math.round((nRet / maxTotal) * 100))}%`;
+        stack.append(retBar);
+      }
+      if (nNew > 0) {
+        const newBar = document.createElement('span');
+        newBar.className = 'cohort-bar-new';
+        newBar.style.height = `${Math.max(4, Math.round((nNew / maxTotal) * 100))}%`;
+        stack.append(newBar);
+      }
+      const dateLbl = document.createElement('span');
+      dateLbl.className = 'cohort-date';
+      dateLbl.textContent = String(c.date).slice(5);
+      bindChartTooltip(col, [
+        c.date,
+        `活跃总计：${number.format(total)} 台`,
+        `新增设备：${number.format(nNew)} 台`,
+        `回访老设备：${number.format(nRet)} 台`,
+      ]);
+      col.append(stack, dateLbl);
+      return col;
+    });
+    chart.replaceChildren(...cols);
+  }
+
+  const tabs = document.querySelectorAll('#retention-alert-tabs .segmented-tab');
+  tabs.forEach((btn) => {
+    if (btn.dataset.tab === 'dormant') {
+      btn.textContent = `沉默流失 (${number.format(retention.dormantCount || 0)})`;
+    } else if (btn.dataset.tab === 'zero') {
+      btn.textContent = `今日 0 外呼 (${number.format(retention.todayZeroCallCount || 0)})`;
+    }
+  });
+  renderRetentionAlertList(retention);
+}
+
+function renderInsights(data) {
+  const insights = data.insights;
+  if (!insights) return;
+  lastInsightsData = insights;
+  const summaryEl = byId('insights-summary');
+  if (summaryEl) {
+    const q = insights.quality || {};
+    const r = insights.retention || {};
+    summaryEl.textContent = `异常设备 ${(q.anomalies || []).length} 台 · 沉默流失 ${number.format(r.dormantCount || 0)} 台 · 今日新增 ${number.format(r.newToday || 0)} 台`;
+  }
+  if (insights.quality) renderQualityPanel(insights.quality);
+  if (insights.rhythm) renderRhythmPanel(insights.rhythm);
+  if (insights.retention) renderRetentionPanel(insights.retention, data.rangeDays);
+}
+
+function initInsightEvents() {
+  const qTabs = document.querySelectorAll('#quality-dim-tabs .segmented-tab');
+  qTabs.forEach((tab) => {
+    tab.addEventListener('click', () => {
+      const nextDim = tab.dataset.dim || 'api';
+      if (nextDim === activeQualityDim) return;
+      activeQualityDim = nextDim;
+      qTabs.forEach((btn) => {
+        const active = btn === tab;
+        btn.classList.toggle('active', active);
+        btn.setAttribute('aria-selected', String(active));
+      });
+      if (lastInsightsData?.quality) renderQualityUnknownBars(lastInsightsData.quality);
+    });
+  });
+
+  const rTabs = document.querySelectorAll('#retention-alert-tabs .segmented-tab');
+  rTabs.forEach((tab) => {
+    tab.addEventListener('click', () => {
+      const nextTab = tab.dataset.tab || 'dormant';
+      if (nextTab === activeRetentionAlertTab) return;
+      activeRetentionAlertTab = nextTab;
+      rTabs.forEach((btn) => {
+        const active = btn === tab;
+        btn.classList.toggle('active', active);
+        btn.setAttribute('aria-selected', String(active));
+      });
+      if (lastInsightsData?.retention) renderRetentionAlertList(lastInsightsData.retention);
+    });
+  });
+}
+
 function initTrendModeEvents() {
   const tabs = document.querySelectorAll('#trend-mode-tabs .segmented-tab');
   tabs.forEach((tab) => {
@@ -2343,6 +2796,7 @@ if (byId('map-date-apply')) byId('map-date-apply').addEventListener('click', ref
 if (byId('map-reset-view')) byId('map-reset-view').addEventListener('click', resetMapToNationalView);
 if (byId('track-exit-btn')) byId('track-exit-btn').addEventListener('click', () => exitDeviceTrack());
 initTrendModeEvents();
+initInsightEvents();
 initRecentTableEvents();
 initScrollSpy();
 initDeviceSearchEvents();
